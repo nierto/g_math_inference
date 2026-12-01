@@ -1,16 +1,15 @@
-//! AVX2 SIMD acceleration for TQ1.9 operations.
+//! SIMD acceleration for TQ1.9 operations (x86_64 AVX2 and AArch64 NEON).
 //!
-//! Active only on x86_64 with the realtime profile (Q16.16, i32 activations).
-//!
-//! - [`tq19_dot_avx2`]: 8× i32 multiply-accumulate per cycle
-//! - [`trit_dot_avx2`]: 8× zero-multiply per cycle via `_mm256_sign_epi32`
-//!
-//! These functions are called from `ops.rs` via runtime detection
-//! (`is_x86_feature_detected!("avx2")`). Scalar fallback is automatic.
+//! Active on x86_64 (runtime AVX2 detection) and aarch64 (baseline NEON) for
+//! the realtime profile (i32 activations). Every kernel computes the exact
+//! same integer accumulator as the scalar reference.
 
-// Only compile on x86_64 — ARM/RISC-V get scalar paths
+/// Bits per activation limb of the TQ1.9 batched path.
+pub(crate) const LIMB_BITS: u32 = 11;
 
-use std::arch::x86_64::*;
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
 
 
 // ============================================================================
@@ -167,9 +166,6 @@ pub(crate) unsafe fn trit_dot_avx2(
 // TQ1.9 rows x a few activations by 16-bit multiply-adds over 11-bit limbs
 // ============================================================================
 
-/// Bits per activation limb of the TQ1.9 batched path.
-pub(crate) const LIMB_BITS: u32 = 11;
-
 /// The per-limb sums `sum_i w[i] * limb_{t,l}[i]` for `T` activations of `L`
 /// limbs each, over `16 * steps` columns of 16-bit weights `w` (limbs of `lb`
 /// bits: `x = sum_l limb_l * 2^(lb l)`, the lower limbs unsigned, the top one
@@ -323,7 +319,209 @@ mod tests {
             scalar_acc += (weights[i] as i64) * (activations[i] as i64);
         }
 
-        let simd_acc = unsafe { tq19_dot_avx2(&weights, &activations) };
+    let simd_acc = unsafe { tq19_dot_avx2(&weights, &activations) };
         assert_eq!(simd_acc, scalar_acc, "remainder handling must be correct");
     }
 }
+} // mod x86
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use x86::{limb_tile_dyn, tq19_dot_avx2, trit_dot_avx2};
+
+// ============================================================================
+// AArch64 NEON parity kernels
+// ============================================================================
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::*;
+
+    /// NEON-accelerated TQ1.9 dot product for i32 activations.
+    ///
+    /// Processes 8 weight×activation pairs per iteration via widening 32×32→64
+    /// `vmlal_s32` / `vmlal_high_s32`, producing the exact same `i64` accumulator
+    /// as the scalar and AVX2 paths.
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn tq19_dot_neon(weights: &[i16], activations: &[i32]) -> i64 {
+        let n = weights.len();
+        let chunks = n / 8;
+        let mut acc0 = vdupq_n_s64(0);
+        let mut acc1 = vdupq_n_s64(0);
+        let w_ptr = weights.as_ptr();
+        let a_ptr = activations.as_ptr();
+        for i in 0..chunks {
+            let off = i * 8;
+            let w8 = vld1q_s16(w_ptr.add(off));
+            let w_lo = vmovl_s16(vget_low_s16(w8));
+            let w_hi = vmovl_high_s16(w8);
+            let a_lo = vld1q_s32(a_ptr.add(off));
+            let a_hi = vld1q_s32(a_ptr.add(off + 4));
+            acc0 = vmlal_s32(acc0, vget_low_s32(w_lo), vget_low_s32(a_lo));
+            acc1 = vmlal_high_s32(acc1, w_lo, a_lo);
+            acc0 = vmlal_s32(acc0, vget_low_s32(w_hi), vget_low_s32(a_hi));
+            acc1 = vmlal_high_s32(acc1, w_hi, a_hi);
+        }
+        let mut result = vaddvq_s64(vaddq_s64(acc0, acc1));
+        for i in (chunks * 8)..n {
+            result += (weights[i] as i64) * (activations[i] as i64);
+        }
+        result
+    }
+
+    /// NEON-accelerated trit dot product for i32 activations.
+    ///
+    /// Widens each trit in `{-1, 0, +1}` to `i32` and uses widening `vmlal_s32`
+    /// directly into `i64` lanes, so even `i32::MIN * (-1)` = `+2^31` is exact
+    /// without overflow checks.
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn trit_dot_neon(trits: &[i8], activations: &[i32]) -> i64 {
+        let n = trits.len();
+        let chunks = n / 8;
+        let mut acc0 = vdupq_n_s64(0);
+        let mut acc1 = vdupq_n_s64(0);
+        let t_ptr = trits.as_ptr();
+        let a_ptr = activations.as_ptr();
+        for i in 0..chunks {
+            let off = i * 8;
+            let t16 = vmovl_s8(vld1_s8(t_ptr.add(off)));
+            let t_lo = vmovl_s16(vget_low_s16(t16));
+            let t_hi = vmovl_high_s16(t16);
+            let a_lo = vld1q_s32(a_ptr.add(off));
+            let a_hi = vld1q_s32(a_ptr.add(off + 4));
+            acc0 = vmlal_s32(acc0, vget_low_s32(a_lo), vget_low_s32(t_lo));
+            acc1 = vmlal_high_s32(acc1, a_lo, t_lo);
+            acc0 = vmlal_s32(acc0, vget_low_s32(a_hi), vget_low_s32(t_hi));
+            acc1 = vmlal_high_s32(acc1, a_hi, t_hi);
+        }
+        let mut result = vaddvq_s64(vaddq_s64(acc0, acc1));
+        for i in (chunks * 8)..n {
+            match trits[i] {
+                1 => result += activations[i] as i64,
+                -1 => result -= activations[i] as i64,
+                _ => {}
+            }
+        }
+        result
+    }
+
+    /// NEON per-limb dot tile over `16 * steps` 16-bit weights `w` and `T`
+    /// activations of `L` limbs each. Uses two `int32x4_t` accumulators per
+    /// `(t, l)` so each 32-bit lane receives at most 2 products per 16-element
+    /// step (matching the exact same overflow period as AVX2 `_mm256_madd_epi16`).
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn limb_tile<const T: usize, const L: usize>(
+        w: *const i16,
+        x: [[*const i16; L]; T],
+        steps: usize,
+        period: usize,
+    ) -> [[i64; L]; T] {
+        let mut acc_a = [[vdupq_n_s32(0); L]; T];
+        let mut acc_b = [[vdupq_n_s32(0); L]; T];
+        let mut wide = [[vdupq_n_s64(0); L]; T];
+        let mut since = 0usize;
+        for s in 0..steps {
+            let w0 = vld1q_s16(w.add(16 * s));
+            let w1 = vld1q_s16(w.add(16 * s + 8));
+            let w0_lo = vget_low_s16(w0);
+            let w1_lo = vget_low_s16(w1);
+            for t in 0..T {
+                for l in 0..L {
+                    let x0 = vld1q_s16(x[t][l].add(16 * s));
+                    let x1 = vld1q_s16(x[t][l].add(16 * s + 8));
+                    acc_a[t][l] = vmlal_s16(acc_a[t][l], w0_lo, vget_low_s16(x0));
+                    acc_a[t][l] = vmlal_high_s16(acc_a[t][l], w0, x0);
+                    acc_b[t][l] = vmlal_s16(acc_b[t][l], w1_lo, vget_low_s16(x1));
+                    acc_b[t][l] = vmlal_high_s16(acc_b[t][l], w1, x1);
+                }
+            }
+            since += 1;
+            if since == period {
+                for t in 0..T {
+                    for l in 0..L {
+                        wide[t][l] = vpadalq_s32(wide[t][l], acc_a[t][l]);
+                        wide[t][l] = vpadalq_s32(wide[t][l], acc_b[t][l]);
+                        acc_a[t][l] = vdupq_n_s32(0);
+                        acc_b[t][l] = vdupq_n_s32(0);
+                    }
+                }
+                since = 0;
+            }
+        }
+        let mut out = [[0i64; L]; T];
+        for t in 0..T {
+            for l in 0..L {
+                let w_tot = vpadalq_s32(vpadalq_s32(wide[t][l], acc_a[t][l]), acc_b[t][l]);
+                out[t][l] = vaddvq_s64(w_tot);
+            }
+        }
+        out
+    }
+
+    #[target_feature(enable = "neon")]
+    pub(crate) unsafe fn limb_tile_dyn(
+        w: *const i16,
+        limbs: &[[*const i16; 4]],
+        l: usize,
+        steps: usize,
+        period: usize,
+        out: &mut [[i64; 4]; 4],
+    ) {
+        macro_rules! go {
+            ($(($t:literal, $l:literal)),*) => {
+                match (limbs.len(), l) {
+                    $( ($t, $l) => {
+                        let x: [[*const i16; $l]; $t] = std::array::from_fn(|i| std::array::from_fn(|j| limbs[i][j]));
+                        let s = limb_tile::<$t, $l>(w, x, steps, period);
+                        for i in 0..$t {
+                            out[i][..$l].copy_from_slice(&s[i]);
+                        }
+                    } )*
+                    _ => unreachable!(),
+                }
+            };
+        }
+        go!((1, 1), (1, 2), (1, 3), (1, 4), (2, 1), (2, 2), (2, 3), (2, 4), (3, 1), (3, 2), (3, 3), (3, 4), (4, 1), (4, 2), (4, 3), (4, 4))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn neon_tq19_dot_matches_scalar() {
+            for len in [8usize, 13, 16, 37] {
+                let weights: Vec<i16> = (0..len).map(|i| ((i as i32 * 1000 - 8000) % 29524) as i16).collect();
+                let activations: Vec<i32> = (0..len).map(|i| (i as i32 * 5000 + 1000) - 20000).collect();
+                let scalar: i64 = weights.iter().zip(&activations).map(|(&w, &a)| w as i64 * a as i64).sum();
+                assert_eq!(unsafe { tq19_dot_neon(&weights, &activations) }, scalar);
+            }
+        }
+
+        #[test]
+        fn neon_trit_dot_matches_scalar_including_i32_min() {
+            let trits: Vec<i8> = vec![1, -1, 0, 1, -1, -1, 0, 1, -1, 1, 0, -1, 1];
+            let mut activations: Vec<i32> = (0..13).map(|i| i * 3000 - 15000).collect();
+            activations[1] = i32::MIN;
+            activations[5] = i32::MIN;
+            let scalar: i64 = trits.iter().zip(&activations).map(|(&t, &a)| t as i64 * a as i64).sum();
+            assert_eq!(unsafe { trit_dot_neon(&trits, &activations) }, scalar);
+        }
+
+        #[test]
+        fn neon_limb_tile_matches_scalar() {
+            let w: Vec<i16> = (0..48).map(|i| (i as i16 * 500) - 10000).collect();
+            let x0: Vec<i16> = (0..48).map(|i| (i as i16 * 37) % 2048).collect();
+            let x1: Vec<i16> = (0..48).map(|i| (i as i16 * 19) - 500).collect();
+            let ptrs = [[x0.as_ptr(), x1.as_ptr(), std::ptr::null(), std::ptr::null()]];
+            let mut out = [[0i64; 4]; 4];
+            unsafe { limb_tile_dyn(w.as_ptr(), &ptrs, 2, 3, 2, &mut out) };
+            let s0: i64 = w.iter().zip(&x0).map(|(&a, &b)| a as i64 * b as i64).sum();
+            let s1: i64 = w.iter().zip(&x1).map(|(&a, &b)| a as i64 * b as i64).sum();
+            assert_eq!(out[0][0], s0);
+            assert_eq!(out[0][1], s1);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) use neon::{limb_tile_dyn, tq19_dot_neon, trit_dot_neon};

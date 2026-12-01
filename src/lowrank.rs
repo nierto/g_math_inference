@@ -9,7 +9,7 @@
 //! so that `K * 2 * max|F| * max|t| < 2^31`. Only when both hold -32768 can a
 //! single pair overflow 32 bits; that call takes the exact scalar path.
 
-use crate::tq5::{avx2_available, MIN_TASK_BYTES, SERIAL_BELOW_BYTES};
+use crate::tq5::{simd_available, MIN_TASK_BYTES, SERIAL_BELOW_BYTES};
 use rayon::prelude::*;
 
 /// A row-major matrix of i16 entries (see the module documentation).
@@ -74,13 +74,18 @@ impl I16Matrix {
         assert_eq!(t.len(), self.cols, "I16Matrix::matvec_i64: length mismatch");
         let cols = self.cols;
         let k = self.steps(t);
-        let simd = cfg!(target_arch = "x86_64") && avx2_available() && k > 0;
+        let simd = simd_available() && k > 0;
         let row = |r: usize| -> i64 {
             let f = &self.data[r * cols..(r + 1) * cols];
             #[cfg(target_arch = "x86_64")]
             if simd {
                 // SAFETY: AVX2 checked; f and t have cols elements; k steps never overflow a lane
                 return unsafe { dot_avx2(f, t, k) };
+            }
+            #[cfg(target_arch = "aarch64")]
+            if simd {
+                // SAFETY: NEON baseline on aarch64; f and t have cols elements; k steps never overflow a lane
+                return unsafe { dot_neon(f, t, k) };
             }
             let _ = simd;
             f.iter().zip(t).map(|(&a, &b)| a as i64 * b as i64).sum()
@@ -122,6 +127,46 @@ unsafe fn dot_avx2(f: &[i16], t: &[i16], k: usize) -> i64 {
     let hi = _mm256_extracti128_si256(wide, 1);
     let s2 = _mm_add_epi64(lo, hi);
     let mut sum = _mm_cvtsi128_si64(_mm_add_epi64(s2, _mm_srli_si128(s2, 8)));
+    for j in steps * 16..n {
+        sum += f[j] as i64 * t[j] as i64;
+    }
+    sum
+}
+
+/// NEON parity for [`dot_avx2`]: 16-column steps with two `int32x4_t`
+/// accumulators (at most 2 products per lane per step), widened to `i64`
+/// every `k` steps via `vpadalq_s32`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_neon(f: &[i16], t: &[i16], k: usize) -> i64 {
+    use std::arch::aarch64::*;
+    let n = f.len();
+    let steps = n / 16;
+    let mut wide = vdupq_n_s64(0);
+    let mut acc_a = vdupq_n_s32(0);
+    let mut acc_b = vdupq_n_s32(0);
+    let mut since = 0usize;
+    for s in 0..steps {
+        let a0 = vld1q_s16(f.as_ptr().add(16 * s));
+        let a1 = vld1q_s16(f.as_ptr().add(16 * s + 8));
+        let b0 = vld1q_s16(t.as_ptr().add(16 * s));
+        let b1 = vld1q_s16(t.as_ptr().add(16 * s + 8));
+        acc_a = vmlal_s16(acc_a, vget_low_s16(a0), vget_low_s16(b0));
+        acc_a = vmlal_high_s16(acc_a, a0, b0);
+        acc_b = vmlal_s16(acc_b, vget_low_s16(a1), vget_low_s16(b1));
+        acc_b = vmlal_high_s16(acc_b, a1, b1);
+        since += 1;
+        if since == k {
+            wide = vpadalq_s32(wide, acc_a);
+            wide = vpadalq_s32(wide, acc_b);
+            acc_a = vdupq_n_s32(0);
+            acc_b = vdupq_n_s32(0);
+            since = 0;
+        }
+    }
+    wide = vpadalq_s32(wide, acc_a);
+    wide = vpadalq_s32(wide, acc_b);
+    let mut sum = vaddvq_s64(wide);
     for j in steps * 16..n {
         sum += f[j] as i64 * t[j] as i64;
     }

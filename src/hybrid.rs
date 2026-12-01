@@ -210,56 +210,41 @@ impl HybridTQ19 {
 
     /// Buffer length for reconstruction: full blocks (up to 15 lanes overhang).
     #[inline]
-    fn buf_len(&self) -> usize {
+    pub(crate) fn buf_len(&self) -> usize {
         ((self.cols + BLOCK_WEIGHTS - 1) / BLOCK_WEIGHTS) * BLOCK_WEIGHTS
     }
 
     /// Reconstruct one row's exact i16 weights into `buf`
     /// (`buf.len() >= self.buf_len()`). Every block lane is overwritten, so
     /// no pre-zeroing is needed; padding lanes decode to 0.
-    fn reconstruct_row_into(&self, row: usize, buf: &mut [i16]) {
+    ///
+    /// Uses a pinned `#[inline(never)]` AVX2 (32 weights / iter), SSE2, or
+    /// NEON kernel so LLVM codegen cannot drift between builds (Rank 8).
+    #[inline(never)]
+    pub(crate) fn reconstruct_row_into(&self, row: usize, buf: &mut [i16]) {
         let blocks_per_row = (self.cols + BLOCK_WEIGHTS - 1) / BLOCK_WEIGHTS;
         let bytes_per_row = blocks_per_row * BLOCK_BYTES;
         let row_bytes = &self.packed[row * bytes_per_row..(row + 1) * bytes_per_row];
         debug_assert!(buf.len() >= blocks_per_row * BLOCK_WEIGHTS);
 
         #[cfg(target_arch = "x86_64")]
-        // SSE2 is baseline on x86_64 — no runtime detection needed.
-        unsafe {
-            use std::arch::x86_64::*;
-            let zero = _mm_setzero_si128();
-            let bias = _mm_set1_epi16(LOW_BIAS);
-            let nib_mask = _mm_set1_epi8(0x0F);
-            for blk in 0..blocks_per_row {
-                let p = row_bytes.as_ptr().add(blk * BLOCK_BYTES);
-                let lo = _mm_loadu_si128(p as *const __m128i); // 16 low-bytes
-                let nb = _mm_loadl_epi64(p.add(BLOCK_WEIGHTS) as *const __m128i); // 8 nibble-bytes
-                // Low nibbles → weights 0..8, high nibbles → weights 8..16.
-                // (srli_epi16 shifts across byte pairs; the & 0x0F per byte
-                // discards the bits that crossed the boundary.)
-                let n_a = _mm_and_si128(nb, nib_mask);
-                let n_b = _mm_and_si128(_mm_srli_epi16(nb, 4), nib_mask);
-                let w_a = _mm_sub_epi16(
-                    _mm_or_si128(
-                        _mm_unpacklo_epi8(lo, zero),
-                        _mm_slli_epi16(_mm_unpacklo_epi8(n_a, zero), 8),
-                    ),
-                    bias,
-                );
-                let w_b = _mm_sub_epi16(
-                    _mm_or_si128(
-                        _mm_unpackhi_epi8(lo, zero),
-                        _mm_slli_epi16(_mm_unpacklo_epi8(n_b, zero), 8),
-                    ),
-                    bias,
-                );
-                let dst = buf.as_mut_ptr().add(blk * BLOCK_WEIGHTS);
-                _mm_storeu_si128(dst as *mut __m128i, w_a);
-                _mm_storeu_si128(dst.add(8) as *mut __m128i, w_b);
+        {
+            if crate::tq5::simd_available() {
+                // SAFETY: AVX2 checked; row_bytes has blocks_per_row * 24 bytes, buf has blocks_per_row * 16 i16s.
+                unsafe { reconstruct_blocks_avx2(row_bytes.as_ptr(), buf.as_mut_ptr(), blocks_per_row) };
+            } else {
+                // SAFETY: SSE2 is baseline on x86_64.
+                unsafe { reconstruct_blocks_sse2(row_bytes.as_ptr(), buf.as_mut_ptr(), blocks_per_row) };
             }
         }
 
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is baseline on aarch64.
+            unsafe { reconstruct_blocks_neon(row_bytes.as_ptr(), buf.as_mut_ptr(), blocks_per_row) };
+        }
+
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             for blk in 0..blocks_per_row {
                 let p = &row_bytes[blk * BLOCK_BYTES..];
@@ -277,7 +262,11 @@ impl HybridTQ19 {
         let start = self.hi_row_ptr[row] as usize;
         let end = self.hi_row_ptr[row + 1] as usize;
         for i in start..end {
-            buf[self.hi_cols[i] as usize] += self.hi_vals[i] as i16 * LOW_MOD as i16;
+            // SAFETY: hi_cols[i] < cols <= buf.len() guaranteed by construction.
+            unsafe {
+                *buf.get_unchecked_mut(*self.hi_cols.get_unchecked(i) as usize) +=
+                    *self.hi_vals.get_unchecked(i) as i16 * LOW_MOD as i16;
+            }
         }
     }
 
@@ -315,6 +304,7 @@ impl HybridTQ19 {
         );
         (0..self.rows)
             .into_par_iter()
+            .with_min_len(64)
             .map_init(
                 || vec![0i16; self.buf_len()],
                 |buf, row| {
@@ -365,6 +355,7 @@ impl HybridTQ19 {
         }
         let by_row: Vec<Vec<Fixed<S, F>>> = (0..self.rows)
             .into_par_iter()
+            .with_min_len(64)
             .map_init(
                 || vec![0i16; self.buf_len()],
                 |buf, row| {
@@ -477,6 +468,113 @@ fn transpose<T: Copy>(by_row: Vec<Vec<T>>, batch_len: usize) -> Vec<Vec<T>> {
     (0..batch_len)
         .map(|b| by_row.iter().map(|r| r[b]).collect())
         .collect()
+}
+
+/// Pinned AVX2 256-bit block reconstruction (Rank 8): 2 blocks (32 weights) per
+/// unrolled iteration, `#[inline(never)]` to eliminate LLVM codegen bistability.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn reconstruct_blocks_avx2(row_bytes: *const u8, buf: *mut i16, blocks: usize) {
+    use std::arch::x86_64::*;
+    let bias = _mm256_set1_epi16(LOW_BIAS);
+    let nib_mask = _mm_set1_epi8(0x0F);
+
+    let mut blk = 0usize;
+    while blk + 1 < blocks {
+        let p0 = row_bytes.add(blk * BLOCK_BYTES);
+        let p1 = p0.add(BLOCK_BYTES);
+
+        let lo0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p0 as *const __m128i));
+        let lo1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p1 as *const __m128i));
+
+        let nb0 = _mm_loadl_epi64(p0.add(BLOCK_WEIGHTS) as *const __m128i);
+        let nb1 = _mm_loadl_epi64(p1.add(BLOCK_WEIGHTS) as *const __m128i);
+
+        let n0_a = _mm_and_si128(nb0, nib_mask);
+        let n0_b = _mm_and_si128(_mm_srli_epi16::<4>(nb0), nib_mask);
+        let n0_16 = _mm_unpacklo_epi64(n0_a, n0_b);
+        let hi0 = _mm256_slli_epi16::<8>(_mm256_cvtepu8_epi16(n0_16));
+
+        let n1_a = _mm_and_si128(nb1, nib_mask);
+        let n1_b = _mm_and_si128(_mm_srli_epi16::<4>(nb1), nib_mask);
+        let n1_16 = _mm_unpacklo_epi64(n1_a, n1_b);
+        let hi1 = _mm256_slli_epi16::<8>(_mm256_cvtepu8_epi16(n1_16));
+
+        let w0 = _mm256_sub_epi16(_mm256_or_si256(lo0, hi0), bias);
+        let w1 = _mm256_sub_epi16(_mm256_or_si256(lo1, hi1), bias);
+
+        let dst = buf.add(blk * BLOCK_WEIGHTS);
+        _mm256_storeu_si256(dst as *mut __m256i, w0);
+        _mm256_storeu_si256(dst.add(BLOCK_WEIGHTS) as *mut __m256i, w1);
+        blk += 2;
+    }
+    if blk < blocks {
+        let p0 = row_bytes.add(blk * BLOCK_BYTES);
+        let lo0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(p0 as *const __m128i));
+        let nb0 = _mm_loadl_epi64(p0.add(BLOCK_WEIGHTS) as *const __m128i);
+        let n0_a = _mm_and_si128(nb0, nib_mask);
+        let n0_b = _mm_and_si128(_mm_srli_epi16::<4>(nb0), nib_mask);
+        let hi0 = _mm256_slli_epi16::<8>(_mm256_cvtepu8_epi16(_mm_unpacklo_epi64(n0_a, n0_b)));
+        let w0 = _mm256_sub_epi16(_mm256_or_si256(lo0, hi0), bias);
+        _mm256_storeu_si256(buf.add(blk * BLOCK_WEIGHTS) as *mut __m256i, w0);
+    }
+}
+
+/// Pinned SSE2 fallback for x86_64 CPUs without AVX2 (Rank 8).
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+unsafe fn reconstruct_blocks_sse2(row_bytes: *const u8, buf: *mut i16, blocks: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm_setzero_si128();
+    let bias = _mm_set1_epi16(LOW_BIAS);
+    let nib_mask = _mm_set1_epi8(0x0F);
+    for blk in 0..blocks {
+        let p = row_bytes.add(blk * BLOCK_BYTES);
+        let lo = _mm_loadu_si128(p as *const __m128i);
+        let nb = _mm_loadl_epi64(p.add(BLOCK_WEIGHTS) as *const __m128i);
+        let n_a = _mm_and_si128(nb, nib_mask);
+        let n_b = _mm_and_si128(_mm_srli_epi16::<4>(nb), nib_mask);
+        let w_a = _mm_sub_epi16(
+            _mm_or_si128(_mm_unpacklo_epi8(lo, zero), _mm_slli_epi16::<8>(_mm_unpacklo_epi8(n_a, zero))),
+            bias,
+        );
+        let w_b = _mm_sub_epi16(
+            _mm_or_si128(_mm_unpackhi_epi8(lo, zero), _mm_slli_epi16::<8>(_mm_unpacklo_epi8(n_b, zero))),
+            bias,
+        );
+        let dst = buf.add(blk * BLOCK_WEIGHTS);
+        _mm_storeu_si128(dst as *mut __m128i, w_a);
+        _mm_storeu_si128(dst.add(8) as *mut __m128i, w_b);
+    }
+}
+
+/// Pinned NEON block reconstruction for aarch64 (Rank 8).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline(never)]
+unsafe fn reconstruct_blocks_neon(row_bytes: *const u8, buf: *mut i16, blocks: usize) {
+    use std::arch::aarch64::*;
+    let bias = vdupq_n_s16(LOW_BIAS);
+    let nib_mask = vdup_n_u8(0x0F);
+    for blk in 0..blocks {
+        let p = row_bytes.add(blk * BLOCK_BYTES);
+        let lo = vld1q_u8(p);
+        let nb = vld1_u8(p.add(BLOCK_WEIGHTS));
+        let n_a = vand_u8(nb, nib_mask);
+        let n_b = vshr_n_u8::<4>(nb);
+        let w_a = vsubq_s16(
+            vreinterpretq_s16_u16(vorrq_u16(vmovl_u8(vget_low_u8(lo)), vshlq_n_u16::<8>(vmovl_u8(n_a)))),
+            bias,
+        );
+        let w_b = vsubq_s16(
+            vreinterpretq_s16_u16(vorrq_u16(vmovl_high_u8(lo), vshlq_n_u16::<8>(vmovl_u8(n_b)))),
+            bias,
+        );
+        let dst = buf.add(blk * BLOCK_WEIGHTS);
+        vst1q_s16(dst, w_a);
+        vst1q_s16(dst.add(8), w_b);
+    }
 }
 
 // ============================================================================

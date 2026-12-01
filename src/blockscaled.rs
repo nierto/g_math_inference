@@ -25,7 +25,7 @@
 
 use crate::bits::{decompose_e4m3, decompose_f32, ue8m0_exponent, E2M1_X2};
 use crate::exact::{FloorDiv, Rounding};
-use crate::tq5::{avx2_available, SplitActivation, MIN_TASK_BYTES, SERIAL_BELOW_BYTES};
+use crate::tq5::{simd_available, SplitActivation, MIN_TASK_BYTES, SERIAL_BELOW_BYTES};
 use g_math::fixed_point::imperative::OverflowDetected;
 use g_math::fixed_point::{Fixed, FixedNum, Storage, WideInt, I512};
 use rayon::prelude::*;
@@ -305,6 +305,11 @@ impl NvFp4Matrix {
     }
 
     #[inline(always)]
+    pub(crate) fn actquant_parts(&self) -> (usize, usize, &[u8], &[u8], &[i32; 256], i128, i32, u64) {
+        (self.nb, self.pairs, &self.packed, &self.scales, &self.mult, self.finish.num, self.finish.shift, self.finish.div.d)
+    }
+
+    #[inline(always)]
     fn code(&self, r: usize, c: usize) -> u8 {
         let b = c / 16;
         (self.packed[r * self.pairs * 16 + (b / 2) * 16 + c % 16] >> (4 * (b % 2))) & 0x0F
@@ -453,6 +458,104 @@ unsafe fn nvfp4_tile<const R: usize, const T: usize>(
     total
 }
 
+/// NEON parity for [`nvfp4_weights`]: sixteen NVFP4 weights as `(lo8, hi8)` `int16x8_t`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn nvfp4_weights_neon<const HI: bool>(
+    pair: *const u8,
+    mult32: *const u32,
+) -> (std::arch::aarch64::int16x8_t, std::arch::aarch64::int16x8_t) {
+    use std::arch::aarch64::*;
+    const TABLE: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+    let table = vld1q_s8(TABLE.as_ptr());
+    let bytes = vld1q_u8(pair);
+    let nib = if HI { vshrq_n_u8::<4>(bytes) } else { vandq_u8(bytes, vdupq_n_u8(0x0F)) };
+    let c = vqtbl1q_s8(table, nib);
+    let m16 = (std::ptr::read_unaligned(mult32) & 0xFFFF) as u16 as i16;
+    let mv = vdupq_n_s16(m16);
+    (vmulq_s16(vmovl_s8(vget_low_s8(c)), mv), vmulq_s16(vmovl_high_s8(c), mv))
+}
+
+/// NEON parity for [`nvfp4_tile`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn nvfp4_tile_neon<const R: usize, const T: usize>(
+    packed: [*const u8; R],
+    scales: [*const u8; R],
+    nb: usize,
+    mult32: *const u32,
+    vecs: [*const i16; T],
+    pairs_per_flush: usize,
+) -> [[i64; T]; R] {
+    use std::arch::aarch64::*;
+    let mut total = [[0i64; T]; R];
+    let full = nb / 2;
+    let mut p = 0usize;
+    while p < full {
+        let end = (p + pairs_per_flush).min(full);
+        let mut acc_a = [[vdupq_n_s32(0); T]; R];
+        let mut acc_b = [[vdupq_n_s32(0); T]; R];
+        while p < end {
+            let b = 2 * p;
+            let mut w0 = [vdupq_n_s16(0); R];
+            let mut w1 = [vdupq_n_s16(0); R];
+            for r in 0..R {
+                let (lo, hi) = nvfp4_weights_neon::<false>(packed[r].add(p * 16), mult32.add(*scales[r].add(b) as usize));
+                w0[r] = lo;
+                w1[r] = hi;
+            }
+            for t in 0..T {
+                let x0 = vld1q_s16(vecs[t].add(b * 16));
+                let x1 = vld1q_s16(vecs[t].add(b * 16 + 8));
+                let (x0l, x1l) = (vget_low_s16(x0), vget_low_s16(x1));
+                for r in 0..R {
+                    acc_a[r][t] = vmlal_s16(acc_a[r][t], vget_low_s16(w0[r]), x0l);
+                    acc_a[r][t] = vmlal_high_s16(acc_a[r][t], w0[r], x0);
+                    acc_b[r][t] = vmlal_s16(acc_b[r][t], vget_low_s16(w1[r]), x1l);
+                    acc_b[r][t] = vmlal_high_s16(acc_b[r][t], w1[r], x1);
+                }
+            }
+            for r in 0..R {
+                let (lo, hi) = nvfp4_weights_neon::<true>(packed[r].add(p * 16), mult32.add(*scales[r].add(b + 1) as usize));
+                w0[r] = lo;
+                w1[r] = hi;
+            }
+            for t in 0..T {
+                let x0 = vld1q_s16(vecs[t].add(b * 16 + 16));
+                let x1 = vld1q_s16(vecs[t].add(b * 16 + 24));
+                let (x0l, x1l) = (vget_low_s16(x0), vget_low_s16(x1));
+                for r in 0..R {
+                    acc_a[r][t] = vmlal_s16(acc_a[r][t], vget_low_s16(w0[r]), x0l);
+                    acc_a[r][t] = vmlal_high_s16(acc_a[r][t], w0[r], x0);
+                    acc_b[r][t] = vmlal_s16(acc_b[r][t], vget_low_s16(w1[r]), x1l);
+                    acc_b[r][t] = vmlal_high_s16(acc_b[r][t], w1[r], x1);
+                }
+            }
+            p += 1;
+        }
+        for r in 0..R {
+            for t in 0..T {
+                total[r][t] += vaddvq_s64(vpadalq_s32(vpadalq_s32(vdupq_n_s64(0), acc_a[r][t]), acc_b[r][t]));
+            }
+        }
+    }
+    if nb % 2 == 1 {
+        let b = nb - 1;
+        for r in 0..R {
+            let (w0, w1) = nvfp4_weights_neon::<false>(packed[r].add(full * 16), mult32.add(*scales[r].add(b) as usize));
+            for t in 0..T {
+                let x0 = vld1q_s16(vecs[t].add(b * 16));
+                let x1 = vld1q_s16(vecs[t].add(b * 16 + 8));
+                let a = vmlal_high_s16(vmull_s16(vget_low_s16(w0), vget_low_s16(x0)), w0, x0);
+                let b_acc = vmlal_high_s16(vmull_s16(vget_low_s16(w1), vget_low_s16(x1)), w1, x1);
+                total[r][t] += vaddvq_s64(vpadalq_s32(vpadalq_s32(vdupq_n_s64(0), a), b_acc));
+            }
+        }
+    }
+    total
+}
+
 // ---------------------------------------------------------------------------
 // MXFP8
 // ---------------------------------------------------------------------------
@@ -491,8 +594,16 @@ pub struct MxFp8Matrix {
     scales: Vec<u8>,
     smin: i32,
     spread: i32,
-    /// the SIMD form, for block scales within 2^7 of each other
+    /// the SIMD form, for block scales within 2^7 of each other (matrix-wide)
     simd: Option<MxSimd>,
+    /// R9 per-row SIMD metadata: each row chooses the fewest exponent classes
+    /// for its own nonzero-block scale spread (so one outlier row never forces
+    /// 8/15 classes or scalar fallback on the rest of the matrix).
+    row_smin: Vec<i32>,
+    row_spread: Vec<i32>,
+    /// 0..=4 indexing `row_simds`, or `u8::MAX` when row spread > 7
+    row_class: Vec<u8>,
+    row_simds: Box<[Option<MxSimd>; 5]>,
     /// the batched form, for block scales within 2^12 of each other: each
     /// weight `ELEM * 2^d = wh * 2^B + wl` in two 16-bit limbs, as
     /// `(B, tile steps per 32-bit lane widening)`
@@ -517,12 +628,39 @@ impl MxFp8Matrix {
         if elems.iter().any(|&b| b & 0x7F == 0x7F) {
             return Err(OverflowDetected::InvalidInput);
         }
+        let c32 = cols / 32;
         let (mut smin, mut smax) = (i32::MAX, i32::MIN);
-        for (k, &s) in scales.iter().enumerate() {
-            let e = ue8m0_exponent(s)? + 127;
-            if elems[k * 32..k * 32 + 32].iter().any(|&b| b & 0x7F != 0) {
-                smin = smin.min(e);
-                smax = smax.max(e);
+        let mut row_smin = Vec::with_capacity(rows);
+        let mut row_spread = Vec::with_capacity(rows);
+        let mut row_class = Vec::with_capacity(rows);
+        let mut used_class = [false; 5];
+        for r in 0..rows {
+            let (mut rsmin, mut rsmax) = (i32::MAX, i32::MIN);
+            let r_base = r * c32;
+            for b in 0..c32 {
+                let k = r_base + b;
+                let e = ue8m0_exponent(scales[k])? + 127;
+                if elems[k * 32..k * 32 + 32].iter().any(|&v| v & 0x7F != 0) {
+                    rsmin = rsmin.min(e);
+                    rsmax = rsmax.max(e);
+                }
+            }
+            if rsmin == i32::MAX {
+                rsmin = 0;
+                rsmax = 0;
+            } else {
+                smin = smin.min(rsmin);
+                smax = smax.max(rsmax);
+            }
+            let rspread = rsmax - rsmin;
+            row_smin.push(rsmin);
+            row_spread.push(rspread);
+            let cls_idx = MxSimd::class_index_for_spread(rspread);
+            if let Some(ci) = cls_idx {
+                used_class[ci] = true;
+                row_class.push(ci as u8);
+            } else {
+                row_class.push(u8::MAX);
             }
         }
         if smin == i32::MAX {
@@ -530,7 +668,24 @@ impl MxFp8Matrix {
             smax = 0;
         }
         let spread = smax - smin;
-        Ok(Self { rows, cols, elems, scales, smin, spread, simd: MxSimd::for_spread(spread), limbs: mx_limbs(spread), rounding: Rounding::Default })
+        let row_simds: Box<[Option<MxSimd>; 5]> = Box::new(std::array::from_fn(|ci| {
+            used_class[ci].then(|| MxSimd::for_class_index(ci))
+        }));
+        Ok(Self {
+            rows,
+            cols,
+            elems,
+            scales,
+            smin,
+            spread,
+            simd: MxSimd::for_spread(spread),
+            row_smin,
+            row_spread,
+            row_class,
+            row_simds,
+            limbs: mx_limbs(spread),
+            rounding: Rounding::Default,
+        })
     }
 
     pub fn rows(&self) -> usize {
@@ -574,9 +729,14 @@ impl MxFp8Matrix {
     }
 
     #[inline(always)]
-    fn row(&self, r: usize) -> (&[u8], &[u8]) {
+    pub(crate) fn row(&self, r: usize) -> (&[u8], &[u8]) {
         let c32 = self.cols / 32;
         (&self.elems[r * self.cols..(r + 1) * self.cols], &self.scales[r * c32..(r + 1) * c32])
+    }
+
+    #[inline(always)]
+    pub(crate) fn elem_table_ref() -> &'static [i32; 256] {
+        &ELEM
     }
 
     /// Block shift `s - s_min`, or `None` for a block whose elements are all
@@ -620,10 +780,10 @@ impl MxFp8Matrix {
         s
     }
 
-    /// `floor(s * 2^(s_min - 136 + extra))`.
+    /// `floor(s * 2^(smin_base - 136 + extra))`.
     #[inline(always)]
-    fn finish(&self, s: i128, extra: i32) -> Option<i128> {
-        let k = self.smin - 136 + extra;
+    fn finish_with_smin(s: i128, smin_base: i32, extra: i32) -> Option<i128> {
+        let k = smin_base - 136 + extra;
         if k >= 0 {
             if s == 0 {
                 return Some(0);
@@ -635,6 +795,12 @@ impl MxFp8Matrix {
         } else {
             Some(s >> ((-k).min(127) as u32))
         }
+    }
+
+    /// `floor(s * 2^(s_min - 136 + extra))`.
+    #[inline(always)]
+    fn finish(&self, s: i128, extra: i32) -> Option<i128> {
+        Self::finish_with_smin(s, self.smin, extra)
     }
 
     fn finish_i512(&self, s: I512, extra: i32) -> Option<i128> {
@@ -669,29 +835,44 @@ const MX_CLASSES: [usize; 5] = [3, 4, 5, 8, 15];
 const MX_FLUSH_STEPS: usize = 16;
 
 impl MxSimd {
+    /// Index in `MX_CLASSES` for the fewest classes whose max entry fits a byte.
+    fn class_index_for_spread(spread: i32) -> Option<usize> {
+        if spread < 0 {
+            return None;
+        }
+        MX_CLASSES.iter().position(|&classes| {
+            let k = 15u32.div_ceil(classes as u32);
+            k as i32 - 1 + spread <= 7
+        })
+    }
+
+    /// Build the full `MxSimd` table for a `MX_CLASSES` index (`0..5`), covering
+    /// every block shift `d in 0..=max_spread` that class supports.
+    fn for_class_index(ci: usize) -> Self {
+        let classes = MX_CLASSES[ci];
+        let k = 15u32.div_ceil(classes as u32);
+        let max_spread = 7 - (k as i32 - 1);
+        let mut cls = [0u8; 32];
+        let pow = (0..=max_spread as u32)
+            .map(|d| {
+                let mut p = [0u8; 32];
+                for e in 0..16u32 {
+                    let t = e.max(1) - 1;
+                    let c = t / k;
+                    p[e as usize] = 1u8 << (t - c * k + d);
+                    p[e as usize + 16] = p[e as usize];
+                    cls[e as usize] = c as u8;
+                    cls[e as usize + 16] = c as u8;
+                }
+                p
+            })
+            .collect();
+        Self { classes, k, pow, cls }
+    }
+
     /// The fewest classes whose largest table entry `2^(k - 1 + spread)` fits a byte.
     fn for_spread(spread: i32) -> Option<Self> {
-        MX_CLASSES.iter().find_map(|&classes| {
-            let k = 15u32.div_ceil(classes as u32);
-            (spread >= 0 && k as i32 - 1 + spread <= 7).then(|| {
-                let mut cls = [0u8; 32];
-                let pow = (0..=spread as u32)
-                    .map(|d| {
-                        let mut p = [0u8; 32];
-                        for e in 0..16u32 {
-                            let t = e.max(1) - 1;
-                            let c = t / k;
-                            p[e as usize] = 1u8 << (t - c * k + d);
-                            p[e as usize + 16] = p[e as usize];
-                            cls[e as usize] = c as u8;
-                            cls[e as usize + 16] = c as u8;
-                        }
-                        p
-                    })
-                    .collect();
-                Self { classes, k, pow, cls }
-            })
-        })
+        Self::class_index_for_spread(spread).map(Self::for_class_index)
     }
 }
 
@@ -715,10 +896,17 @@ unsafe fn mx_words(src: *const u8, pow: std::arch::x86_64::__m256i, cls: std::ar
 }
 
 /// One MXFP8 row against `H` activation halves: the exact sums
-/// `sum_c ELEM * 2^d * half` (block shift relative to `s_min`).
+/// `sum_c ELEM * 2^d * half` (block shift relative to `smin_base`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn mxfp8_row<const C: usize, const H: usize>(m: &MxFp8Matrix, sd: &MxSimd, r: usize, halves: [*const i16; H]) -> [i128; H] {
+unsafe fn mxfp8_row<const C: usize, const H: usize>(
+    m: &MxFp8Matrix,
+    sd: &MxSimd,
+    r: usize,
+    smin_base: i32,
+    spread_base: i32,
+    halves: [*const i16; H],
+) -> [i128; H] {
     use std::arch::x86_64::*;
     let (elems, scales) = m.row(r);
     let cls = _mm256_loadu_si256(sd.cls.as_ptr() as *const __m256i);
@@ -726,7 +914,10 @@ unsafe fn mxfp8_row<const C: usize, const H: usize>(m: &MxFp8Matrix, sd: &MxSimd
     let mut acc = [[_mm256_setzero_si256(); H]; C];
     let mut steps = 0usize;
     for (b, &sb) in scales.iter().enumerate() {
-        let Some(d) = m.shift(sb) else { continue };
+        let d = sb as i32 - smin_base;
+        if !(0..=spread_base).contains(&d) {
+            continue;
+        }
         let pow = _mm256_loadu_si256(sd.pow[d as usize].as_ptr() as *const __m256i);
         for half in 0..2 {
             let j = b * 32 + half * 16;
@@ -916,6 +1107,256 @@ unsafe fn nvfp4_decode_row(m: &NvFp4Matrix, r: usize, out: &mut [i16]) {
     }
 }
 
+/// NEON parity for [`mx_words`]: sixteen MXFP8 elements as
+/// `((w_lo, w_hi), (c_lo, c_hi))` in `int16x8_t`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn mx_words_neon(
+    src: *const u8,
+    pow: std::arch::aarch64::uint8x16_t,
+    cls: std::arch::aarch64::uint8x16_t,
+) -> (
+    (std::arch::aarch64::int16x8_t, std::arch::aarch64::int16x8_t),
+    (std::arch::aarch64::int16x8_t, std::arch::aarch64::int16x8_t),
+) {
+    use std::arch::aarch64::*;
+    let raw = vld1q_u8(src);
+    let e = vandq_u8(vshrq_n_u8::<3>(raw), vdupq_n_u8(15));
+    let is_zero_e = vceqq_u8(e, vdupq_n_u8(0));
+    let hid = vbicq_u8(vdupq_n_u8(8), is_zero_e);
+    let sm = vorrq_u8(vandq_u8(raw, vdupq_n_u8(7)), hid);
+    let p = vqtbl1q_u8(pow, e);
+    let c = vqtbl1q_u8(cls, e);
+    let prod_lo = vreinterpretq_s16_u16(vmull_u8(vget_low_u8(sm), vget_low_u8(p)));
+    let prod_hi = vreinterpretq_s16_u16(vmull_high_u8(sm, p));
+    let neg_b = vreinterpretq_s8_u8(vcltzq_s8(vreinterpretq_s8_u8(raw)));
+    let nm_lo = vreinterpretq_u16_s16(vmovl_s8(vget_low_s8(neg_b)));
+    let nm_hi = vreinterpretq_u16_s16(vmovl_high_s8(neg_b));
+    let w_lo = vbslq_s16(nm_lo, vnegq_s16(prod_lo), prod_lo);
+    let w_hi = vbslq_s16(nm_hi, vnegq_s16(prod_hi), prod_hi);
+    let c_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(c)));
+    let c_hi = vreinterpretq_s16_u16(vmovl_high_u8(c));
+    ((w_lo, w_hi), (c_lo, c_hi))
+}
+
+/// NEON parity for [`mxfp8_row`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn mxfp8_row_neon<const C: usize, const H: usize>(
+    m: &MxFp8Matrix,
+    sd: &MxSimd,
+    r: usize,
+    smin_base: i32,
+    spread_base: i32,
+    halves: [*const i16; H],
+) -> [i128; H] {
+    use std::arch::aarch64::*;
+    let (elems, scales) = m.row(r);
+    let cls = vld1q_u8(sd.cls.as_ptr());
+    let mut total = [0i128; H];
+    let mut acc_a = [[vdupq_n_s32(0); H]; C];
+    let mut acc_b = [[vdupq_n_s32(0); H]; C];
+    let mut steps = 0usize;
+    for (b, &sb) in scales.iter().enumerate() {
+        let d = sb as i32 - smin_base;
+        if !(0..=spread_base).contains(&d) {
+            continue;
+        }
+        let pow = vld1q_u8(sd.pow[d as usize].as_ptr());
+        for half in 0..2 {
+            let j = b * 32 + half * 16;
+            let ((w0, w1), (c0, c1)) = mx_words_neon(elems.as_ptr().add(j), pow, cls);
+            let mut wc0 = [vdupq_n_s16(0); C];
+            let mut wc1 = [vdupq_n_s16(0); C];
+            for k in 0..C {
+                let kv = vdupq_n_s16(k as i16);
+                wc0[k] = vandq_s16(w0, vreinterpretq_s16_u16(vceqq_s16(c0, kv)));
+                wc1[k] = vandq_s16(w1, vreinterpretq_s16_u16(vceqq_s16(c1, kv)));
+            }
+            for h in 0..H {
+                let x0 = vld1q_s16(halves[h].add(j));
+                let x1 = vld1q_s16(halves[h].add(j + 8));
+                let (x0l, x1l) = (vget_low_s16(x0), vget_low_s16(x1));
+                for k in 0..C {
+                    acc_a[k][h] = vmlal_s16(acc_a[k][h], vget_low_s16(wc0[k]), x0l);
+                    acc_a[k][h] = vmlal_high_s16(acc_a[k][h], wc0[k], x0);
+                    acc_b[k][h] = vmlal_s16(acc_b[k][h], vget_low_s16(wc1[k]), x1l);
+                    acc_b[k][h] = vmlal_high_s16(acc_b[k][h], wc1[k], x1);
+                }
+            }
+        }
+        steps += 2;
+        if steps >= MX_FLUSH_STEPS {
+            for k in 0..C {
+                for h in 0..H {
+                    let s = vaddvq_s64(vpadalq_s32(vpadalq_s32(vdupq_n_s64(0), acc_a[k][h]), acc_b[k][h]));
+                    total[h] += (s as i128) << (sd.k * k as u32);
+                    acc_a[k][h] = vdupq_n_s32(0);
+                    acc_b[k][h] = vdupq_n_s32(0);
+                }
+            }
+            steps = 0;
+        }
+    }
+    for k in 0..C {
+        for h in 0..H {
+            let s = vaddvq_s64(vpadalq_s32(vpadalq_s32(vdupq_n_s64(0), acc_a[k][h]), acc_b[k][h]));
+            total[h] += (s as i128) << (sd.k * k as u32);
+        }
+    }
+    total
+}
+
+/// NEON parity for [`mxfp8_decode_limbs`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn mxfp8_decode_limbs_neon(m: &MxFp8Matrix, b_bits: u32, r: usize, out: &mut [i16]) {
+    use std::arch::aarch64::*;
+    let (elems, scales) = m.row(r);
+    let cols = m.cols;
+    assert!(out.len() >= 2 * cols);
+    let o = out.as_mut_ptr();
+    let mask = vdupq_n_s32((1i32 << b_bits) - 1);
+    let neg_b = vdupq_n_s32(-(b_bits as i32));
+    let one_u = vdupq_n_u32(1);
+    let zero16 = vdupq_n_s16(0);
+    for (b, &sb) in scales.iter().enumerate() {
+        let Some(d) = m.shift(sb) else {
+            for off in [b * 32, b * 32 + 8, b * 32 + 16, b * 32 + 24, cols + b * 32, cols + b * 32 + 8, cols + b * 32 + 16, cols + b * 32 + 24] {
+                vst1q_s16(o.add(off), zero16);
+            }
+            continue;
+        };
+        let dv = vdupq_n_s32(d as i32);
+        for q in 0..4 {
+            let j = b * 32 + q * 8;
+            let raw8 = vld1_u8(elems.as_ptr().add(j));
+            let g16 = vmovl_s8(vreinterpret_s8_u8(raw8));
+            let g0 = vmovl_s16(vget_low_s16(g16));
+            let g1 = vmovl_high_s16(g16);
+            let mut lo = [vdup_n_s16(0); 2];
+            let mut hi = [vdup_n_s16(0); 2];
+            for (h, gv) in [g0, g1].into_iter().enumerate() {
+                let gu = vreinterpretq_u32_s32(gv);
+                let e = vandq_u32(vshrq_n_u32::<3>(gu), vdupq_n_u32(15));
+                let sub = vceqq_u32(e, vdupq_n_u32(0));
+                let sm = vreinterpretq_s32_u32(vorrq_u32(vandq_u32(gu, vdupq_n_u32(7)), vbicq_u32(vdupq_n_u32(8), sub)));
+                let t = vreinterpretq_s32_u32(vsubq_u32(vmaxq_u32(e, one_u), one_u));
+                let mag = vshlq_s32(sm, vaddq_s32(t, dv));
+                let neg_m = vcltzq_s32(gv);
+                let w = vbslq_s32(neg_m, vnegq_s32(mag), mag);
+                lo[h] = vmovn_s32(vandq_s32(w, mask));
+                hi[h] = vmovn_s32(vshlq_s32(w, neg_b));
+            }
+            vst1q_s16(o.add(j), vcombine_s16(lo[0], lo[1]));
+            vst1q_s16(o.add(cols + j), vcombine_s16(hi[0], hi[1]));
+        }
+    }
+}
+
+/// NEON parity for [`i16_tile`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn i16_tile_neon<const R: usize, const T: usize>(
+    w: [*const i16; R],
+    v: [*const i16; T],
+    n: usize,
+    period: usize,
+) -> [[i64; T]; R] {
+    use std::arch::aarch64::*;
+    let steps = n / 16;
+    let mut total = [[0i64; T]; R];
+    let mut s = 0usize;
+    while s < steps {
+        let end = (s + period).min(steps);
+        let mut acc_a = [[vdupq_n_s32(0); T]; R];
+        let mut acc_b = [[vdupq_n_s32(0); T]; R];
+        while s < end {
+            let mut w0 = [vdupq_n_s16(0); R];
+            let mut w1 = [vdupq_n_s16(0); R];
+            for r in 0..R {
+                w0[r] = vld1q_s16(w[r].add(s * 16));
+                w1[r] = vld1q_s16(w[r].add(s * 16 + 8));
+            }
+            for t in 0..T {
+                let x0 = vld1q_s16(v[t].add(s * 16));
+                let x1 = vld1q_s16(v[t].add(s * 16 + 8));
+                let (x0l, x1l) = (vget_low_s16(x0), vget_low_s16(x1));
+                for r in 0..R {
+                    acc_a[r][t] = vmlal_s16(acc_a[r][t], vget_low_s16(w0[r]), x0l);
+                    acc_a[r][t] = vmlal_high_s16(acc_a[r][t], w0[r], x0);
+                    acc_b[r][t] = vmlal_s16(acc_b[r][t], vget_low_s16(w1[r]), x1l);
+                    acc_b[r][t] = vmlal_high_s16(acc_b[r][t], w1[r], x1);
+                }
+            }
+            s += 1;
+        }
+        for r in 0..R {
+            for t in 0..T {
+                total[r][t] += vaddvq_s64(vpadalq_s32(vpadalq_s32(vdupq_n_s64(0), acc_a[r][t]), acc_b[r][t]));
+            }
+        }
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn i16_tile_dyn_neon(w: &[*const i16], v: &[&[i16]], n: usize, period: usize) -> [[i64; TILE_T]; TILE_R] {
+    let mut out = [[0i64; TILE_T]; TILE_R];
+    macro_rules! go {
+        ($r:literal, $t:literal) => {{
+            let wa: [*const i16; $r] = std::array::from_fn(|k| w[k]);
+            let va: [*const i16; $t] = std::array::from_fn(|k| v[k].as_ptr());
+            let a = i16_tile_neon::<$r, $t>(wa, va, n, period);
+            for r in 0..$r {
+                out[r][..$t].copy_from_slice(&a[r]);
+            }
+        }};
+    }
+    match (w.len(), v.len()) {
+        (3, 4) => go!(3, 4),
+        (3, 3) => go!(3, 3),
+        (3, 2) => go!(3, 2),
+        (3, _) => go!(3, 1),
+        (2, 4) => go!(2, 4),
+        (2, 3) => go!(2, 3),
+        (2, 2) => go!(2, 2),
+        (2, _) => go!(2, 1),
+        (_, 4) => go!(1, 4),
+        (_, 3) => go!(1, 3),
+        (_, 2) => go!(1, 2),
+        (_, _) => go!(1, 1),
+    }
+    out
+}
+
+/// NEON parity for [`nvfp4_decode_row`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn nvfp4_decode_row_neon(m: &NvFp4Matrix, r: usize, out: &mut [i16]) {
+    use std::arch::aarch64::*;
+    assert!(out.len() >= m.cols);
+    let (packed, scales) = m.row_ptrs(r);
+    let m32 = m.mult32.as_deref().unwrap().as_ptr();
+    let o = out.as_mut_ptr();
+    for p in 0..m.nb / 2 {
+        let b = 2 * p;
+        let (l0, h0) = nvfp4_weights_neon::<false>(packed.add(p * 16), m32.add(*scales.add(b) as usize));
+        vst1q_s16(o.add(b * 16), l0);
+        vst1q_s16(o.add(b * 16 + 8), h0);
+        let (l1, h1) = nvfp4_weights_neon::<true>(packed.add(p * 16), m32.add(*scales.add(b + 1) as usize));
+        vst1q_s16(o.add(b * 16 + 16), l1);
+        vst1q_s16(o.add(b * 16 + 24), h1);
+    }
+    if m.nb % 2 == 1 {
+        let b = m.nb - 1;
+        let (l0, h0) = nvfp4_weights_neon::<false>(packed.add((m.nb / 2) * 16), m32.add(*scales.add(b) as usize));
+        vst1q_s16(o.add(b * 16), l0);
+        vst1q_s16(o.add(b * 16 + 8), h0);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // shared drivers
 // ---------------------------------------------------------------------------
@@ -931,6 +1372,18 @@ trait BlockRows: Sync {
     fn bytes_per_row(&self) -> usize;
     /// `floor(sum_c value(r, c) * x[c] * 2^extra)`, `None` past 128 bits.
     fn row_out(&self, r: usize, x: &[i32], split: Option<&SplitActivation>, extra: i32) -> Option<i128>;
+    /// Interleaved two-row output (R9): shares activation loads across rows `r0` and `r1`.
+    #[inline]
+    fn row_pair_out(
+        &self,
+        r0: usize,
+        r1: usize,
+        x: &[i32],
+        split: Option<&SplitActivation>,
+        extra: i32,
+    ) -> (Option<i128>, Option<i128>) {
+        (self.row_out(r0, x, split, extra), self.row_out(r1, x, split, extra))
+    }
     /// The output from an exact row sum.
     fn finish_sum(&self, s: i128, extra: i32) -> Option<i128>;
     /// The exact row sum at 512 bits (the wide-activation path).
@@ -993,6 +1446,21 @@ impl BlockRows for NvFp4Matrix {
         let s = self.nv_row_sum(r, x, split);
         rounded(self.rounding, extra, |e| self.finish.apply(s, e))
     }
+    #[inline]
+    fn row_pair_out(
+        &self,
+        r0: usize,
+        r1: usize,
+        x: &[i32],
+        split: Option<&SplitActivation>,
+        extra: i32,
+    ) -> (Option<i128>, Option<i128>) {
+        let (s0, s1) = self.nv_row_pair_sum(r0, r1, x, split);
+        (
+            rounded(self.rounding, extra, |e| self.finish.apply(s0, e)),
+            rounded(self.rounding, extra, |e| self.finish.apply(s1, e)),
+        )
+    }
     fn row_sum_wide(&self, r: usize, x: &[i32], split: Option<&SplitActivation>) -> I512 {
         I512::from(self.nv_row_sum(r, x, split))
     }
@@ -1040,7 +1508,32 @@ impl BlockRows for NvFp4Matrix {
                 _ => go!(1),
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(r < self.rows && (1..=DIRECT_MAX_VECS).contains(&vecs.len()) && vecs.iter().all(|v| v.len() >= self.cols));
+            let m32 = self.mult32.as_deref().unwrap().as_ptr();
+            let (pk, sc) = self.row_ptrs(r);
+            macro_rules! go {
+                ($t:literal) => {{
+                    let vs: [*const i16; $t] = std::array::from_fn(|k| vecs[k].as_ptr());
+                    let [a] = nvfp4_tile_neon::<1, $t>([pk], [sc], self.nb, m32, vs, self.pairs_per_flush);
+                    for k in 0..$t {
+                        out[k] = a[k] as i128;
+                    }
+                }};
+            }
+            match vecs.len() {
+                8 => go!(8),
+                7 => go!(7),
+                6 => go!(6),
+                5 => go!(5),
+                4 => go!(4),
+                3 => go!(3),
+                2 => go!(2),
+                _ => go!(1),
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = (r, vecs);
         out
     }
@@ -1048,7 +1541,7 @@ impl BlockRows for NvFp4Matrix {
         self.hi_correction(r, xs)
     }
     fn batch_ready(&self) -> bool {
-        cfg!(target_arch = "x86_64") && self.mult32.is_some() && avx2_available()
+        self.mult32.is_some() && simd_available()
     }
     fn tile_period(&self) -> usize {
         // a step adds at most 2 * wmax * 2^15 per lane; two steps per block pair
@@ -1057,7 +1550,9 @@ impl BlockRows for NvFp4Matrix {
     unsafe fn decode_row(&self, r: usize, out: &mut [i16]) {
         #[cfg(target_arch = "x86_64")]
         nvfp4_decode_row(self, r, out);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        nvfp4_decode_row_neon(self, r, out);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = (r, out);
     }
 }
@@ -1068,7 +1563,7 @@ impl NvFp4Matrix {
     fn nv_row_sum(&self, r: usize, x: &[i32], split: Option<&SplitActivation>) -> i128 {
         #[cfg(target_arch = "x86_64")]
         if let (Some(xs), Some(m32)) = (split, self.mult32.as_deref()) {
-            if avx2_available() {
+            if simd_available() {
                 let (pk, sc) = self.row_ptrs(r);
                 // SAFETY: AVX2 checked; the row has nb blocks, the halves cols elements
                 let s = unsafe {
@@ -1083,7 +1578,88 @@ impl NvFp4Matrix {
                 return s;
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        if let (Some(xs), Some(m32)) = (split, self.mult32.as_deref()) {
+            let (pk, sc) = self.row_ptrs(r);
+            // SAFETY: NEON baseline on aarch64; the row has nb blocks, the halves cols elements
+            let s = unsafe {
+                if sparse(xs, self.cols, Self::SPARSE_DIV) {
+                    let [[lo]] = nvfp4_tile_neon::<1, 1>([pk], [sc], self.nb, m32.as_ptr(), [xs.lo.as_ptr()], self.pairs_per_flush);
+                    lo as i128 + self.hi_correction(r, xs)
+                } else {
+                    let [[lo, hi]] = nvfp4_tile_neon::<1, 2>([pk], [sc], self.nb, m32.as_ptr(), [xs.lo.as_ptr(), xs.hi.as_ptr()], self.pairs_per_flush);
+                    lo as i128 + ((hi as i128) << 16)
+                }
+            };
+            return s;
+        }
         self.sum_scalar(r, x)
+    }
+
+    /// Interleaved 2-row exact sum sharing activation vector loads (R9).
+    #[inline]
+    fn nv_row_pair_sum(&self, r0: usize, r1: usize, x: &[i32], split: Option<&SplitActivation>) -> (i128, i128) {
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(xs), Some(m32)) = (split, self.mult32.as_deref()) {
+            if simd_available() {
+                let (pk0, sc0) = self.row_ptrs(r0);
+                let (pk1, sc1) = self.row_ptrs(r1);
+                // SAFETY: AVX2 checked; both rows have nb blocks, the halves cols elements.
+                return unsafe {
+                    if sparse(xs, self.cols, Self::SPARSE_DIV) {
+                        let [[lo0], [lo1]] = nvfp4_tile::<2, 1>(
+                            [pk0, pk1],
+                            [sc0, sc1],
+                            self.nb,
+                            m32.as_ptr(),
+                            [xs.lo.as_ptr()],
+                            self.pairs_per_flush,
+                        );
+                        (lo0 as i128 + self.hi_correction(r0, xs), lo1 as i128 + self.hi_correction(r1, xs))
+                    } else {
+                        let [[lo0, hi0], [lo1, hi1]] = nvfp4_tile::<2, 2>(
+                            [pk0, pk1],
+                            [sc0, sc1],
+                            self.nb,
+                            m32.as_ptr(),
+                            [xs.lo.as_ptr(), xs.hi.as_ptr()],
+                            self.pairs_per_flush,
+                        );
+                        (lo0 as i128 + ((hi0 as i128) << 16), lo1 as i128 + ((hi1 as i128) << 16))
+                    }
+                };
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let (Some(xs), Some(m32)) = (split, self.mult32.as_deref()) {
+            let (pk0, sc0) = self.row_ptrs(r0);
+            let (pk1, sc1) = self.row_ptrs(r1);
+            // SAFETY: NEON baseline on aarch64; both rows have nb blocks, the halves cols elements.
+            return unsafe {
+                if sparse(xs, self.cols, Self::SPARSE_DIV) {
+                    let [[lo0], [lo1]] = nvfp4_tile_neon::<2, 1>(
+                        [pk0, pk1],
+                        [sc0, sc1],
+                        self.nb,
+                        m32.as_ptr(),
+                        [xs.lo.as_ptr()],
+                        self.pairs_per_flush,
+                    );
+                    (lo0 as i128 + self.hi_correction(r0, xs), lo1 as i128 + self.hi_correction(r1, xs))
+                } else {
+                    let [[lo0, hi0], [lo1, hi1]] = nvfp4_tile_neon::<2, 2>(
+                        [pk0, pk1],
+                        [sc0, sc1],
+                        self.nb,
+                        m32.as_ptr(),
+                        [xs.lo.as_ptr(), xs.hi.as_ptr()],
+                        self.pairs_per_flush,
+                    );
+                    (lo0 as i128 + ((hi0 as i128) << 16), lo1 as i128 + ((hi1 as i128) << 16))
+                }
+            };
+        }
+        (self.sum_scalar(r0, x), self.sum_scalar(r1, x))
     }
 
     fn hi_correction(&self, r: usize, xs: &SplitActivation) -> i128 {
@@ -1110,14 +1686,23 @@ impl BlockRows for MxFp8Matrix {
     }
     #[inline]
     fn row_out(&self, r: usize, x: &[i32], split: Option<&SplitActivation>, extra: i32) -> Option<i128> {
-        match self.mx_row_sum(r, x, split) {
-            RowSum::N(s) => rounded(self.rounding, extra, |e| self.finish(s, e)),
+        let (sum, smin_base) = self.mx_row_sum_local(r, x, split);
+        match sum {
+            RowSum::N(s) => rounded(self.rounding, extra, |e| Self::finish_with_smin(s, smin_base, e)),
             RowSum::W(s) => rounded(self.rounding, extra, |e| self.finish_i512(s, e)),
         }
     }
     fn row_sum_wide(&self, r: usize, x: &[i32], split: Option<&SplitActivation>) -> I512 {
-        match self.mx_row_sum(r, x, split) {
-            RowSum::N(s) => I512::from(s),
+        let (sum, smin_base) = self.mx_row_sum_local(r, x, split);
+        match sum {
+            RowSum::N(s) => {
+                if s == 0 {
+                    I512::from(0i128)
+                } else {
+                    let d = (smin_base - self.smin) as usize;
+                    I512::from(s) << d
+                }
+            }
             RowSum::W(s) => s,
         }
     }
@@ -1133,7 +1718,7 @@ impl BlockRows for MxFp8Matrix {
         self.hi_correction(r, xs)
     }
     fn batch_ready(&self) -> bool {
-        cfg!(target_arch = "x86_64") && self.limbs.is_some() && avx2_available()
+        self.limbs.is_some() && simd_available()
     }
     fn batch_rows(&self) -> usize {
         2
@@ -1147,32 +1732,70 @@ impl BlockRows for MxFp8Matrix {
     unsafe fn decode_row(&self, r: usize, out: &mut [i16]) {
         #[cfg(target_arch = "x86_64")]
         mxfp8_decode_limbs(self, self.limbs.unwrap().0, r, out);
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        mxfp8_decode_limbs_neon(self, self.limbs.unwrap().0, r, out);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = (r, out);
     }
 }
 
 impl MxFp8Matrix {
-    /// The exact row sum `sum ELEM * 2^d * x` (before `2^(s_min - 136)`).
+    /// The exact row sum `sum ELEM * 2^(scale - smin_base) * x`, returning
+    /// `(sum, smin_base)`. Uses R9 per-row exponent classes (`row_class[r]`)
+    /// so an outlier row never slows down the rest of the matrix.
     #[inline]
-    fn mx_row_sum(&self, r: usize, x: &[i32], split: Option<&SplitActivation>) -> RowSum {
+    fn mx_row_sum_local(&self, r: usize, x: &[i32], split: Option<&SplitActivation>) -> (RowSum, i32) {
+        let ci = self.row_class[r];
+        let r_smin = self.row_smin[r];
+        let r_spread = self.row_spread[r];
         #[cfg(target_arch = "x86_64")]
-        if let (Some(xs), Some(sd)) = (split, self.simd.as_ref()) {
-            if avx2_available() {
+        if ci != u8::MAX {
+            if let (Some(xs), Some(sd)) = (split, self.row_simds[ci as usize].as_ref()) {
+                if simd_available() {
+                    let (lo, hi) = (xs.lo.as_ptr(), xs.hi.as_ptr());
+                    let is_sparse = sparse(xs, self.cols, Self::SPARSE_DIV);
+                    macro_rules! run {
+                        ($c:literal) => {
+                            if is_sparse {
+                                let [s] = mxfp8_row::<$c, 1>(self, sd, r, r_smin, r_spread, [lo]);
+                                s + self.hi_correction_local(r, xs, r_smin, r_spread)
+                            } else {
+                                let [l, h] = mxfp8_row::<$c, 2>(self, sd, r, r_smin, r_spread, [lo, hi]);
+                                l + (h << 16)
+                            }
+                        };
+                    }
+                    // SAFETY: AVX2 checked; the halves have cols elements
+                    let s = unsafe {
+                        match sd.classes {
+                            3 => run!(3),
+                            4 => run!(4),
+                            5 => run!(5),
+                            8 => run!(8),
+                            _ => run!(15),
+                        }
+                    };
+                    return (RowSum::N(s), r_smin);
+                }
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if ci != u8::MAX {
+            if let (Some(xs), Some(sd)) = (split, self.row_simds[ci as usize].as_ref()) {
                 let (lo, hi) = (xs.lo.as_ptr(), xs.hi.as_ptr());
-                let sparse = sparse(xs, self.cols, Self::SPARSE_DIV);
+                let is_sparse = sparse(xs, self.cols, Self::SPARSE_DIV);
                 macro_rules! run {
                     ($c:literal) => {
-                        if sparse {
-                            let [s] = mxfp8_row::<$c, 1>(self, sd, r, [lo]);
-                            s + self.hi_correction(r, xs)
+                        if is_sparse {
+                            let [s] = mxfp8_row_neon::<$c, 1>(self, sd, r, r_smin, r_spread, [lo]);
+                            s + self.hi_correction_local(r, xs, r_smin, r_spread)
                         } else {
-                            let [l, h] = mxfp8_row::<$c, 2>(self, sd, r, [lo, hi]);
+                            let [l, h] = mxfp8_row_neon::<$c, 2>(self, sd, r, r_smin, r_spread, [lo, hi]);
                             l + (h << 16)
                         }
                     };
                 }
-                // SAFETY: AVX2 checked; the halves have cols elements
+                // SAFETY: NEON baseline on aarch64; the halves have cols elements
                 let s = unsafe {
                     match sd.classes {
                         3 => run!(3),
@@ -1182,26 +1805,32 @@ impl MxFp8Matrix {
                         _ => run!(15),
                     }
                 };
-                return RowSum::N(s);
+                return (RowSum::N(s), r_smin);
             }
         }
+        let _ = (ci, r_smin, r_spread);
         if self.spread <= MX_I128_SPREAD {
-            RowSum::N(self.sum_scalar_i128(r, x))
+            (RowSum::N(self.sum_scalar_i128(r, x)), self.smin)
         } else {
-            RowSum::W(self.sum_scalar_i512(r, x))
+            (RowSum::W(self.sum_scalar_i512(r, x)), self.smin)
         }
     }
 
-    fn hi_correction(&self, r: usize, xs: &SplitActivation) -> i128 {
+    fn hi_correction_local(&self, r: usize, xs: &SplitActivation, smin_base: i32, spread_base: i32) -> i128 {
         let (elems, scales) = self.row(r);
         let mut s = 0i128;
         for &(i, h) in &xs.hi_nz {
             let i = i as usize;
-            if let Some(d) = self.shift(scales[i / 32]) {
-                s += ((ELEM[elems[i] as usize] as i64 * h as i64) as i128) << d;
+            let d = scales[i / 32] as i32 - smin_base;
+            if (0..=spread_base).contains(&d) {
+                s += ((ELEM[elems[i] as usize] as i64 * h as i64) as i128) << d as u32;
             }
         }
         s << 16
+    }
+
+    fn hi_correction(&self, r: usize, xs: &SplitActivation) -> i128 {
+        self.hi_correction_local(r, xs, self.smin, self.spread)
     }
 }
 
@@ -1220,7 +1849,19 @@ fn min_rows_per_task<M: BlockRows>(m: &M) -> usize {
 fn matvec_raw<M: BlockRows>(m: &M, x: &[i32]) -> Vec<i32> {
     check_len(m, x, "matvec");
     let split = SplitActivation::new(x);
-    (0..m.n_rows()).map(|r| narrow_i32(m.row_out(r, x, split.as_ref(), 0), M::NAME)).collect()
+    let n = m.n_rows();
+    let mut out = vec![0i32; n];
+    let mut r = 0usize;
+    while r + 1 < n {
+        let (a, b) = m.row_pair_out(r, r + 1, x, split.as_ref(), 0);
+        out[r] = narrow_i32(a, M::NAME);
+        out[r + 1] = narrow_i32(b, M::NAME);
+        r += 2;
+    }
+    if r < n {
+        out[r] = narrow_i32(m.row_out(r, x, split.as_ref(), 0), M::NAME);
+    }
+    out
 }
 
 fn matvec_par_raw<M: BlockRows>(m: &M, x: &[i32]) -> Vec<i32> {
@@ -1229,17 +1870,41 @@ fn matvec_par_raw<M: BlockRows>(m: &M, x: &[i32]) -> Vec<i32> {
         return matvec_raw(m, x);
     }
     let split = SplitActivation::new(x);
-    (0..m.n_rows())
-        .into_par_iter()
-        .with_min_len(min_rows_per_task(m))
-        .map(|r| narrow_i32(m.row_out(r, x, split.as_ref(), 0), M::NAME))
-        .collect()
+    let n = m.n_rows();
+    let mut out = vec![0i32; n];
+    let min_pairs = (min_rows_per_task(m) / 2).max(1);
+    out.par_chunks_mut(2)
+        .with_min_len(min_pairs)
+        .enumerate()
+        .for_each(|(p, chunk)| {
+            let r = 2 * p;
+            if chunk.len() == 2 {
+                let (a, b) = m.row_pair_out(r, r + 1, x, split.as_ref(), 0);
+                chunk[0] = narrow_i32(a, M::NAME);
+                chunk[1] = narrow_i32(b, M::NAME);
+            } else {
+                chunk[0] = narrow_i32(m.row_out(r, x, split.as_ref(), 0), M::NAME);
+            }
+        });
+    out
 }
 
 fn matvec_q2f_raw<M: BlockRows>(m: &M, x: &[i32], frac: u32) -> Vec<i64> {
     check_len(m, x, "matvec_q2f");
     let split = SplitActivation::new(x);
-    (0..m.n_rows()).map(|r| narrow_i64(m.row_out(r, x, split.as_ref(), frac as i32), M::NAME)).collect()
+    let n = m.n_rows();
+    let mut out = vec![0i64; n];
+    let mut r = 0usize;
+    while r + 1 < n {
+        let (a, b) = m.row_pair_out(r, r + 1, x, split.as_ref(), frac as i32);
+        out[r] = narrow_i64(a, M::NAME);
+        out[r + 1] = narrow_i64(b, M::NAME);
+        r += 2;
+    }
+    if r < n {
+        out[r] = narrow_i64(m.row_out(r, x, split.as_ref(), frac as i32), M::NAME);
+    }
+    out
 }
 
 fn matvec_q2f_par_raw<M: BlockRows>(m: &M, x: &[i32], frac: u32) -> Vec<i64> {
@@ -1248,11 +1913,23 @@ fn matvec_q2f_par_raw<M: BlockRows>(m: &M, x: &[i32], frac: u32) -> Vec<i64> {
         return matvec_q2f_raw(m, x, frac);
     }
     let split = SplitActivation::new(x);
-    (0..m.n_rows())
-        .into_par_iter()
-        .with_min_len(min_rows_per_task(m))
-        .map(|r| narrow_i64(m.row_out(r, x, split.as_ref(), frac as i32), M::NAME))
-        .collect()
+    let n = m.n_rows();
+    let mut out = vec![0i64; n];
+    let min_pairs = (min_rows_per_task(m) / 2).max(1);
+    out.par_chunks_mut(2)
+        .with_min_len(min_pairs)
+        .enumerate()
+        .for_each(|(p, chunk)| {
+            let r = 2 * p;
+            if chunk.len() == 2 {
+                let (a, b) = m.row_pair_out(r, r + 1, x, split.as_ref(), frac as i32);
+                chunk[0] = narrow_i64(a, M::NAME);
+                chunk[1] = narrow_i64(b, M::NAME);
+            } else {
+                chunk[0] = narrow_i64(m.row_out(r, x, split.as_ref(), frac as i32), M::NAME);
+            }
+        });
+    out
 }
 
 thread_local! {
@@ -1337,7 +2014,7 @@ fn matvec_batch_par_into_raw<M: BlockRows, T: Copy + Send>(m: &M, batch: &[&[i32
         })
         .collect();
     if !vecs.is_empty() {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let nv = vecs.len();
             let mut sums = vec![0i128; nv * rows];
@@ -1369,8 +2046,11 @@ fn matvec_batch_par_into_raw<M: BlockRows, T: Copy + Send>(m: &M, batch: &[&[i32
                             for wt in wrows.chunks(TILE_R) {
                                 let wp: Vec<*const i16> = wt.iter().map(|&(i, c)| scratch[i * width + c * cols..].as_ptr()).collect();
                                 for (bi, blk) in vchunk.chunks(TILE_T).enumerate() {
-                                    // SAFETY: AVX2 (batch_ready); rows and vectors hold cols elements
+                                    // SAFETY: SIMD (batch_ready); rows and vectors hold cols elements
+                                    #[cfg(target_arch = "x86_64")]
                                     let acc = unsafe { i16_tile_dyn(&wp, blk, cols, period) };
+                                    #[cfg(target_arch = "aarch64")]
+                                    let acc = unsafe { i16_tile_dyn_neon(&wp, blk, cols, period) };
                                     for t in 0..blk.len() {
                                         for (wi, &(i, c)) in wt.iter().enumerate() {
                                             part[(bi * TILE_T + t) * nr + i] += (acc[wi][t] as i128) << m.batch_shift(c);

@@ -404,7 +404,7 @@ impl PlanarTQ19 {
     /// `buf.len()` must be at least `self.cols + 7`: the dense-plane kernel
     /// writes 8 lanes per 5-weight step (lanes 5..8 of each LUT entry are
     /// zero), overhanging up to 7 slots past the last real column.
-    fn reconstruct_row_into(&self, row: usize, buf: &mut [i16]) {
+    pub(crate) fn reconstruct_row_into(&self, row: usize, buf: &mut [i16]) {
         debug_assert!(buf.len() >= self.cols + 7);
         buf.fill(0);
         let bytes_per_row = (self.cols + 4) / 5;
@@ -434,7 +434,23 @@ impl PlanarTQ19 {
                         }
                     }
 
-                    #[cfg(not(target_arch = "x86_64"))]
+                    #[cfg(target_arch = "aarch64")]
+                    // NEON is baseline on aarch64 — no runtime detection needed.
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let mut j = 0usize;
+                        for &b in row_bytes {
+                            if b != ZERO_BYTE {
+                                let contrib = vld1q_s16(lut[b as usize].as_ptr());
+                                let dst = buf.as_mut_ptr().add(j);
+                                let cur = vld1q_s16(dst);
+                                vst1q_s16(dst, vaddq_s16(cur, contrib));
+                            }
+                            j += 5;
+                        }
+                    }
+
+                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                     {
                         let mut j = 0usize;
                         for &b in row_bytes {
@@ -467,7 +483,7 @@ impl PlanarTQ19 {
 
     /// Buffer length for `reconstruct_row_into` (cols + 8-lane overhang pad).
     #[inline]
-    fn buf_len(&self) -> usize {
+    pub(crate) fn buf_len(&self) -> usize {
         self.cols + 8
     }
 

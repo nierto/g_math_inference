@@ -22,7 +22,7 @@
 //! bit.
 
 use crate::exact::Rounding;
-use crate::tq5::{avx2_available, MIN_TASK_BYTES, SERIAL_BELOW_BYTES};
+use crate::tq5::{simd_available, MIN_TASK_BYTES, SERIAL_BELOW_BYTES};
 use g_math::fixed_point::imperative::hadamard::walsh_hadamard_blocks_in_place;
 use g_math::fixed_point::imperative::OverflowDetected;
 use g_math::fixed_point::{Fixed, FixedNum};
@@ -398,7 +398,165 @@ impl Ptq1Matrix {
             return;
         }
         let nb = cols / PTQ1_BLOCK;
-        let simd = cfg!(target_arch = "x86_64") && avx2_available();
+        let simd = simd_available();
+
+        // R10 sign-only fast path (`vpsignd` on 32-bit lanes / NEON parity):
+        // When all prepared activations satisfy |u| < 2^27 and batch size <= 4,
+        // each 128-trit block dots directly against i32 activations in registers
+        // with zero multiplies, zero limb splits, zero scratch, and zero outlier
+        // passes (two 64-element i32 accumulators stay below 8 * 2^27 = 2^30 < 2^31).
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if simd && inputs.len() <= 4 {
+            const SIGN_LIMIT: i64 = 1i64 << 27;
+            let fits_sign = inputs
+                .iter()
+                .all(|p| p.u.iter().all(|&v| v > -SIGN_LIMIT && v < SIGN_LIMIT));
+            if fits_sign {
+                let u32s: Vec<Vec<i32>> = inputs.iter().map(|p| p.u.iter().map(|&v| v as i32).collect()).collect();
+                let u_ptrs: Vec<*const i32> = u32s.iter().map(|v| v.as_ptr()).collect();
+                let n = inputs.len();
+                let bytes_per_row = nb * PTQ1_BLOCK_BYTES;
+                let rows_per_task = (MIN_TASK_BYTES / bytes_per_row.max(1)).max(2);
+                let tasks = rows.div_ceil(rows_per_task);
+                // SAFETY: u32s outlives the parallel task scope; each slice has `cols` elements.
+                let ptr_addrs: Vec<usize> = u_ptrs.iter().map(|&p| p as usize).collect();
+                let sign_task = |g: usize| {
+                    let r0 = g * rows_per_task;
+                    let nr = rows_per_task.min(rows - r0);
+                    #[cfg(target_arch = "x86_64")]
+                    if n == 1 {
+                        let u_ptr = ptr_addrs[0] as *const i32;
+                        let mut r = r0;
+                        let r_end = r0 + nr;
+                        while r + 1 < r_end {
+                            let mut a0 = 0i128;
+                            let mut a1 = 0i128;
+                            let off0 = r * nb * PTQ1_BLOCK_BYTES;
+                            let off1 = (r + 1) * nb * PTQ1_BLOCK_BYTES;
+                            for b in 0..nb {
+                                let b0 = &self.blocks[off0 + b * PTQ1_BLOCK_BYTES..off0 + (b + 1) * PTQ1_BLOCK_BYTES];
+                                let b1 = &self.blocks[off1 + b * PTQ1_BLOCK_BYTES..off1 + (b + 1) * PTQ1_BLOCK_BYTES];
+                                let s0 = half_s24(u16::from_le_bytes([b0[26], b0[27]])).unwrap_or(0) as i128;
+                                let s1 = half_s24(u16::from_le_bytes([b1[26], b1[27]])).unwrap_or(0) as i128;
+                                // SAFETY: AVX2 verified; b0, b1 hold 28 bytes, u_ptr holds cols i32s with |u| < 2^27.
+                                let (d0, d1) = unsafe { dot_block_sign_2rows_avx2(b0.as_ptr(), b1.as_ptr(), u_ptr.add(b * PTQ1_BLOCK)) };
+                                a0 += s0 * d0 as i128;
+                                a1 += s1 * d1 as i128;
+                            }
+                            sink(0, r, a0);
+                            sink(0, r + 1, a1);
+                            r += 2;
+                        }
+                        if r < r_end {
+                            let mut a0 = 0i128;
+                            let off0 = r * nb * PTQ1_BLOCK_BYTES;
+                            for b in 0..nb {
+                                let b0 = &self.blocks[off0 + b * PTQ1_BLOCK_BYTES..off0 + (b + 1) * PTQ1_BLOCK_BYTES];
+                                let s0 = half_s24(u16::from_le_bytes([b0[26], b0[27]])).unwrap_or(0) as i128;
+                                if s0 == 0 {
+                                    continue;
+                                }
+                                let [d0] = unsafe { dot_block_sign_avx2::<1>(b0.as_ptr(), [u_ptr.add(b * PTQ1_BLOCK)]) };
+                                a0 += s0 * d0 as i128;
+                            }
+                            sink(0, r, a0);
+                        }
+                        return;
+                    }
+                    for r in r0..r0 + nr {
+                        let mut acc = [0i128; 4];
+                        let row_off = r * nb * PTQ1_BLOCK_BYTES;
+                        for b in 0..nb {
+                            let blk = &self.blocks[row_off + b * PTQ1_BLOCK_BYTES..row_off + (b + 1) * PTQ1_BLOCK_BYTES];
+                            let scale = half_s24(u16::from_le_bytes([blk[26], blk[27]])).unwrap_or(0) as i128;
+                            if scale == 0 {
+                                continue;
+                            }
+                            let col_off = b * PTQ1_BLOCK;
+                            #[cfg(target_arch = "x86_64")]
+                            let dots = unsafe {
+                                match n {
+                                    1 => [dot_block_sign_avx2::<1>(blk.as_ptr(), [(ptr_addrs[0] as *const i32).add(col_off)])[0], 0, 0, 0],
+                                    2 => {
+                                        let d = dot_block_sign_avx2::<2>(
+                                            blk.as_ptr(),
+                                            [(ptr_addrs[0] as *const i32).add(col_off), (ptr_addrs[1] as *const i32).add(col_off)],
+                                        );
+                                        [d[0], d[1], 0, 0]
+                                    }
+                                    3 => {
+                                        let d = dot_block_sign_avx2::<3>(
+                                            blk.as_ptr(),
+                                            [
+                                                (ptr_addrs[0] as *const i32).add(col_off),
+                                                (ptr_addrs[1] as *const i32).add(col_off),
+                                                (ptr_addrs[2] as *const i32).add(col_off),
+                                            ],
+                                        );
+                                        [d[0], d[1], d[2], 0]
+                                    }
+                                    _ => dot_block_sign_avx2::<4>(
+                                        blk.as_ptr(),
+                                        [
+                                            (ptr_addrs[0] as *const i32).add(col_off),
+                                            (ptr_addrs[1] as *const i32).add(col_off),
+                                            (ptr_addrs[2] as *const i32).add(col_off),
+                                            (ptr_addrs[3] as *const i32).add(col_off),
+                                        ],
+                                    ),
+                                }
+                            };
+                            #[cfg(target_arch = "aarch64")]
+                            let dots = unsafe {
+                                match n {
+                                    1 => [dot_block_sign_neon::<1>(blk.as_ptr(), [(ptr_addrs[0] as *const i32).add(col_off)])[0], 0, 0, 0],
+                                    2 => {
+                                        let d = dot_block_sign_neon::<2>(
+                                            blk.as_ptr(),
+                                            [(ptr_addrs[0] as *const i32).add(col_off), (ptr_addrs[1] as *const i32).add(col_off)],
+                                        );
+                                        [d[0], d[1], 0, 0]
+                                    }
+                                    3 => {
+                                        let d = dot_block_sign_neon::<3>(
+                                            blk.as_ptr(),
+                                            [
+                                                (ptr_addrs[0] as *const i32).add(col_off),
+                                                (ptr_addrs[1] as *const i32).add(col_off),
+                                                (ptr_addrs[2] as *const i32).add(col_off),
+                                            ],
+                                        );
+                                        [d[0], d[1], d[2], 0]
+                                    }
+                                    _ => dot_block_sign_neon::<4>(
+                                        blk.as_ptr(),
+                                        [
+                                            (ptr_addrs[0] as *const i32).add(col_off),
+                                            (ptr_addrs[1] as *const i32).add(col_off),
+                                            (ptr_addrs[2] as *const i32).add(col_off),
+                                            (ptr_addrs[3] as *const i32).add(col_off),
+                                        ],
+                                    ),
+                                }
+                            };
+                            for k in 0..n {
+                                acc[k] += scale * dots[k] as i128;
+                            }
+                        }
+                        for k in 0..n {
+                            sink(k, r, acc[k]);
+                        }
+                    }
+                };
+                if par && rows * bytes_per_row >= SERIAL_BELOW_BYTES {
+                    (0..tasks).into_par_iter().for_each(sign_task);
+                } else {
+                    (0..tasks).for_each(sign_task);
+                }
+                return;
+            }
+        }
+
         let (lb, limbs, period) = if simd { self.limb_plan(inputs) } else { (0, 0, 0) };
         if simd {
             if par && inputs.len() > 1 {
@@ -422,7 +580,7 @@ impl Ptq1Matrix {
                 }
                 return;
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let n = inputs.len();
                 let panel = PANEL.min(cols);
@@ -438,8 +596,11 @@ impl Ptq1Matrix {
                             let r = r0 + i;
                             for b in 0..pw / PTQ1_BLOCK {
                                 let blk = self.block(r, p0 / PTQ1_BLOCK + b);
-                                // SAFETY: AVX2 checked; the block has 28 bytes, the scratch 128 words from b
+                                // SAFETY: SIMD checked; the block has 28 bytes, the scratch 128 words from b
+                                #[cfg(target_arch = "x86_64")]
                                 unsafe { decode_block_avx2(blk.as_ptr(), scratch[b * PTQ1_BLOCK..].as_mut_ptr(), self.fold.mult(r, blk)) };
+                                #[cfg(target_arch = "aarch64")]
+                                unsafe { decode_block_neon(blk.as_ptr(), scratch[b * PTQ1_BLOCK..].as_mut_ptr(), self.fold.mult(r, blk)) };
                             }
                             for (qi, quad) in cin.chunks(4).enumerate() {
                                 let mut ptrs = [[std::ptr::null::<i16>(); 4]; 4];
@@ -671,6 +832,238 @@ unsafe fn decode_block_avx2(b: *const u8, out: *mut i16, mult: i16) {
     _mm256_storeu_si256(out.add(112) as *mut __m256i, weights(v, pow));
 }
 
+/// NEON parity for [`decode_block_avx2`]: 128 trits of one PTQ1_0 block times
+/// `mult` as `i16` in element order.
+///
+/// `q_pow = q.wrapping_mul(3^n)` in `uint8x8_t`, widened times 3 via `vmull_u8`,
+/// shifted right 8 bits to get `t + 1 in {0, 1, 2}`, then `(t + 1) * mult - mult`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn decode_block_neon(b: *const u8, out: *mut i16, mult: i16) {
+    use std::arch::aarch64::*;
+    let three = vdup_n_u8(3);
+    let mv = vdupq_n_s16(mult);
+    let weights = |v: uint8x8_t, pow: uint8x8_t| -> int16x8_t {
+        let qp = vmul_u8(v, pow);
+        let t1 = vreinterpretq_s16_u16(vshrq_n_u16::<8>(vmull_u8(qp, three)));
+        vsubq_s16(vmulq_s16(t1, mv), mv)
+    };
+    // bytes 0..16: digit n -> elements 16*n .. 16*n + 16
+    let a_lo = vld1_u8(b);
+    let a_hi = vld1_u8(b.add(8));
+    for (n, &p) in POW3.iter().enumerate() {
+        let pv = vdup_n_u8(p);
+        vst1q_s16(out.add(16 * n), weights(a_lo, pv));
+        vst1q_s16(out.add(16 * n + 8), weights(a_hi, pv));
+    }
+    // bytes 16..24: digit n -> elements 80 + 8*n .. 80 + 8*n + 8
+    let bl = vld1_u8(b.add(16));
+    for (n, &p) in POW3.iter().enumerate() {
+        vst1q_s16(out.add(80 + 8 * n), weights(bl, vdup_n_u8(p)));
+    }
+    // bytes 24..26: elements 120 + 2*n + h for n in 0..4, h in 0..2
+    let (h0, h1) = (*b.add(24), *b.add(25));
+    let qh_arr = [h0, h1, h0, h1, h0, h1, h0, h1];
+    let pow_arr = [1u8, 1, 3, 3, 9, 9, 27, 27];
+    vst1q_s16(out.add(120), weights(vld1_u8(qh_arr.as_ptr()), vld1_u8(pow_arr.as_ptr())));
+}
+
+/// R10 sign-only AVX2 dot of one 128-trit PTQ1_0 block against `N` activation
+/// vectors whose elements satisfy `|u| < 2^27`: uses `_mm256_sign_epi32`
+/// (`vpsignd`) directly in registers with zero multiplies and zero scratch.
+/// Two 64-element i32 accumulators keep each lane below `8 * 2^27 = 2^30 < 2^31`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_block_sign_avx2<const N: usize>(b: *const u8, u: [*const i32; N]) -> [i64; N] {
+    use std::arch::x86_64::*;
+    let three = _mm256_set1_epi16(3);
+    let one16 = _mm256_set1_epi16(1);
+    let mut acc_a = [_mm256_setzero_si256(); N];
+    let mut acc_b = [_mm256_setzero_si256(); N];
+
+    macro_rules! accum16 {
+        ($acc:ident, $trits16:expr, $off:expr) => {{
+            let t_v: __m256i = $trits16;
+            let t_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(t_v));
+            let t_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(t_v));
+            let off: usize = $off;
+            for k in 0..N {
+                let u_lo = _mm256_loadu_si256(u[k].add(off) as *const __m256i);
+                let u_hi = _mm256_loadu_si256(u[k].add(off + 8) as *const __m256i);
+                $acc[k] = _mm256_add_epi32($acc[k], _mm256_sign_epi32(u_lo, t_lo));
+                $acc[k] = _mm256_add_epi32($acc[k], _mm256_sign_epi32(u_hi, t_hi));
+            }
+        }};
+    }
+
+    // bytes 0..16: digit n = 0..5 -> elements 16*n .. 16*n + 16
+    let a = _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(b as *const __m128i)), 8);
+    for n in 0..4usize {
+        let t = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(a, _mm256_set1_epi16(POW3[n] as i16)), three), one16);
+        accum16!(acc_a, t, 16 * n);
+    }
+    {
+        let t = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(a, _mm256_set1_epi16(POW3[4] as i16)), three), one16);
+        accum16!(acc_b, t, 64);
+    }
+    // bytes 16..24: digits (0,1) and (2,3) -> elements 80..112
+    let bl = _mm_slli_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64(b.add(16) as *const __m128i)), 8);
+    let bb = _mm256_set_m128i(bl, bl);
+    for n in [0usize, 2] {
+        let pow = _mm256_set_m128i(_mm_set1_epi16(POW3[n + 1] as i16), _mm_set1_epi16(POW3[n] as i16));
+        let t = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(bb, pow), three), one16);
+        accum16!(acc_b, t, 80 + 8 * n);
+    }
+    // digit 4 of bytes 16..24 (112..120) + bytes 24..26 (120..128)
+    let (h0, h1) = ((*b.add(24) as i16) << 8, (*b.add(25) as i16) << 8);
+    let qh = _mm_set_epi16(h1, h0, h1, h0, h1, h0, h1, h0);
+    let v = _mm256_set_m128i(qh, bl);
+    let pow = _mm256_set_m128i(_mm_set_epi16(27, 27, 9, 9, 3, 3, 1, 1), _mm_set1_epi16(81));
+    let t_tail = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(v, pow), three), one16);
+    accum16!(acc_b, t_tail, 112);
+
+    #[inline(always)]
+    unsafe fn hsum_i32_to_i64(v: __m256i) -> i64 {
+        let lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(v));
+        let hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256::<1>(v));
+        let s4 = _mm256_add_epi64(lo, hi);
+        let s2 = _mm_add_epi64(_mm256_castsi256_si128(s4), _mm256_extracti128_si256::<1>(s4));
+        _mm_cvtsi128_si64(s2) + _mm_extract_epi64::<1>(s2)
+    }
+
+    let mut out = [0i64; N];
+    for k in 0..N {
+        out[k] = hsum_i32_to_i64(acc_a[k]) + hsum_i32_to_i64(acc_b[k]);
+    }
+    out
+}
+
+/// R10 sign-only 2-row interleaved AVX2 dot: shares every `u` load across 2 rows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dot_block_sign_2rows_avx2(b0: *const u8, b1: *const u8, u: *const i32) -> (i64, i64) {
+    use std::arch::x86_64::*;
+    let three = _mm256_set1_epi16(3);
+    let one16 = _mm256_set1_epi16(1);
+    let mut a0_lo = _mm256_setzero_si256();
+    let mut a0_hi = _mm256_setzero_si256();
+    let mut a1_lo = _mm256_setzero_si256();
+    let mut a1_hi = _mm256_setzero_si256();
+
+    macro_rules! step16 {
+        ($acc0:ident, $acc1:ident, $t0:expr, $t1:expr, $off:expr) => {{
+            let tv0: __m256i = $t0;
+            let tv1: __m256i = $t1;
+            let off: usize = $off;
+            let u_lo = _mm256_loadu_si256(u.add(off) as *const __m256i);
+            let u_hi = _mm256_loadu_si256(u.add(off + 8) as *const __m256i);
+            let t0_l = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(tv0));
+            let t0_h = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(tv0));
+            $acc0 = _mm256_add_epi32($acc0, _mm256_sign_epi32(u_lo, t0_l));
+            $acc0 = _mm256_add_epi32($acc0, _mm256_sign_epi32(u_hi, t0_h));
+            let t1_l = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(tv1));
+            let t1_h = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(tv1));
+            $acc1 = _mm256_add_epi32($acc1, _mm256_sign_epi32(u_lo, t1_l));
+            $acc1 = _mm256_add_epi32($acc1, _mm256_sign_epi32(u_hi, t1_h));
+        }};
+    }
+
+    let x0 = _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(b0 as *const __m128i)), 8);
+    let x1 = _mm256_slli_epi16(_mm256_cvtepu8_epi16(_mm_loadu_si128(b1 as *const __m128i)), 8);
+    for n in 0..4usize {
+        let pv = _mm256_set1_epi16(POW3[n] as i16);
+        let t0 = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(x0, pv), three), one16);
+        let t1 = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(x1, pv), three), one16);
+        step16!(a0_lo, a1_lo, t0, t1, 16 * n);
+    }
+    {
+        let pv = _mm256_set1_epi16(POW3[4] as i16);
+        let t0 = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(x0, pv), three), one16);
+        let t1 = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(x1, pv), three), one16);
+        step16!(a0_hi, a1_hi, t0, t1, 64);
+    }
+    let bl0 = _mm_slli_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64(b0.add(16) as *const __m128i)), 8);
+    let bl1 = _mm_slli_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64(b1.add(16) as *const __m128i)), 8);
+    let bb0 = _mm256_set_m128i(bl0, bl0);
+    let bb1 = _mm256_set_m128i(bl1, bl1);
+    for n in [0usize, 2] {
+        let pow = _mm256_set_m128i(_mm_set1_epi16(POW3[n + 1] as i16), _mm_set1_epi16(POW3[n] as i16));
+        let t0 = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(bb0, pow), three), one16);
+        let t1 = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(bb1, pow), three), one16);
+        step16!(a0_hi, a1_hi, t0, t1, 80 + 8 * n);
+    }
+    let qh0 = _mm_set_epi16((*b0.add(25) as i16) << 8, (*b0.add(24) as i16) << 8, (*b0.add(25) as i16) << 8, (*b0.add(24) as i16) << 8, (*b0.add(25) as i16) << 8, (*b0.add(24) as i16) << 8, (*b0.add(25) as i16) << 8, (*b0.add(24) as i16) << 8);
+    let qh1 = _mm_set_epi16((*b1.add(25) as i16) << 8, (*b1.add(24) as i16) << 8, (*b1.add(25) as i16) << 8, (*b1.add(24) as i16) << 8, (*b1.add(25) as i16) << 8, (*b1.add(24) as i16) << 8, (*b1.add(25) as i16) << 8, (*b1.add(24) as i16) << 8);
+    let pow = _mm256_set_m128i(_mm_set_epi16(27, 27, 9, 9, 3, 3, 1, 1), _mm_set1_epi16(81));
+    let t0 = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(_mm256_set_m128i(qh0, bl0), pow), three), one16);
+    let t1 = _mm256_sub_epi16(_mm256_mulhi_epu16(_mm256_mullo_epi16(_mm256_set_m128i(qh1, bl1), pow), three), one16);
+    step16!(a0_hi, a1_hi, t0, t1, 112);
+
+    #[inline(always)]
+    unsafe fn hsum_i32_to_i64(v: __m256i) -> i64 {
+        let lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(v));
+        let hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256::<1>(v));
+        let s4 = _mm256_add_epi64(lo, hi);
+        let s2 = _mm_add_epi64(_mm256_castsi256_si128(s4), _mm256_extracti128_si256::<1>(s4));
+        _mm_cvtsi128_si64(s2) + _mm_extract_epi64::<1>(s2)
+    }
+    (hsum_i32_to_i64(a0_lo) + hsum_i32_to_i64(a0_hi), hsum_i32_to_i64(a1_lo) + hsum_i32_to_i64(a1_hi))
+}
+
+/// R10 sign-only NEON parity for [`dot_block_sign_avx2`].
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_block_sign_neon<const N: usize>(b: *const u8, u: [*const i32; N]) -> [i64; N] {
+    use std::arch::aarch64::*;
+    let three = vdup_n_u8(3);
+    let one16 = vdupq_n_s16(1);
+    let zero32 = vdupq_n_s32(0);
+    let mut acc_a = [vdupq_n_s64(0); N];
+
+    let decode8 = |v: uint8x8_t, pow: uint8x8_t| -> int16x8_t {
+        let qp = vmul_u8(v, pow);
+        let t1 = vreinterpretq_s16_u16(vshrq_n_u16::<8>(vmull_u8(qp, three)));
+        vsubq_s16(t1, one16)
+    };
+    macro_rules! accum8 {
+        ($t8:expr, $off:expr) => {{
+            let t8: int16x8_t = $t8;
+            let t_lo = vmovl_s16(vget_low_s16(t8));
+            let t_hi = vmovl_high_s16(t8);
+            let off: usize = $off;
+            for k in 0..N {
+                let u_lo = vld1q_s32(u[k].add(off));
+                let u_hi = vld1q_s32(u[k].add(off + 4));
+                let p_lo = vbslq_s32(vceqq_s32(t_lo, zero32), zero32, vbslq_s32(vcltzq_s32(t_lo), vnegq_s32(u_lo), u_lo));
+                let p_hi = vbslq_s32(vceqq_s32(t_hi, zero32), zero32, vbslq_s32(vcltzq_s32(t_hi), vnegq_s32(u_hi), u_hi));
+                acc_a[k] = vpadalq_s32(vpadalq_s32(acc_a[k], p_lo), p_hi);
+            }
+        }};
+    }
+
+    let a_lo = vld1_u8(b);
+    let a_hi = vld1_u8(b.add(8));
+    for (n, &p) in POW3.iter().enumerate() {
+        let pv = vdup_n_u8(p);
+        accum8!(decode8(a_lo, pv), 16 * n);
+        accum8!(decode8(a_hi, pv), 16 * n + 8);
+    }
+    let bl = vld1_u8(b.add(16));
+    for (n, &p) in POW3.iter().enumerate() {
+        accum8!(decode8(bl, vdup_n_u8(p)), 80 + 8 * n);
+    }
+    let (h0, h1) = (*b.add(24), *b.add(25));
+    let qh_arr = [h0, h1, h0, h1, h0, h1, h0, h1];
+    let pow_arr = [1u8, 1, 3, 3, 9, 9, 27, 27];
+    accum8!(decode8(vld1_u8(qh_arr.as_ptr()), vld1_u8(pow_arr.as_ptr())), 120);
+
+    let mut out = [0i64; N];
+    for k in 0..N {
+        out[k] = vaddvq_s64(acc_a[k]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,13 +1115,22 @@ mod tests {
             decode_block_scalar(&b, &mut out);
             assert_eq!(&out[..], &want[..], "round {round}");
             #[cfg(target_arch = "x86_64")]
-            if avx2_available() {
+            if crate::tq5::avx2_available() {
                 unsafe { decode_block_avx2(b.as_ptr(), wide.as_mut_ptr(), 1) };
                 assert!(wide.iter().zip(&want).all(|(a, b)| *a == *b as i16), "avx2 round {round}");
                 // the folded factor at its extremes
                 for mult in [-32752i16, 32752, 2047, -1023, 0] {
                     unsafe { decode_block_avx2(b.as_ptr(), wide.as_mut_ptr(), mult) };
                     assert!(wide.iter().zip(&want).all(|(a, b)| *a as i32 == *b as i32 * mult as i32), "avx2 round {round} mult {mult}");
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                unsafe { decode_block_neon(b.as_ptr(), wide.as_mut_ptr(), 1) };
+                assert!(wide.iter().zip(&want).all(|(a, b)| *a == *b as i16), "neon round {round}");
+                for mult in [-32752i16, 32752, 2047, -1023, 0] {
+                    unsafe { decode_block_neon(b.as_ptr(), wide.as_mut_ptr(), mult) };
+                    assert!(wide.iter().zip(&want).all(|(a, b)| *a as i32 == *b as i32 * mult as i32), "neon round {round} mult {mult}");
                 }
             }
         }

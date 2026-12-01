@@ -92,6 +92,12 @@ impl TqWord for i32 {
                 return Some(unsafe { super::simd::tq19_dot_avx2(weights, activations) });
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if weights.len() >= 8 {
+                return Some(unsafe { super::simd::tq19_dot_neon(weights, activations) });
+            }
+        }
         None
     }
     #[inline]
@@ -100,6 +106,12 @@ impl TqWord for i32 {
         {
             if std::is_x86_feature_detected!("avx2") && trits.len() >= 8 {
                 return Some(unsafe { super::simd::trit_dot_avx2(trits, activations) });
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if trits.len() >= 8 {
+                return Some(unsafe { super::simd::trit_dot_neon(trits, activations) });
             }
         }
         let _ = (trits, activations);

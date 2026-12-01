@@ -3,6 +3,62 @@
 All notable changes to g_math_inference are documented in this file. Each
 release names the g_math version it was verified against.
 
+## [0.1.7] - 2026-12-01
+
+Additive and bit-identical: every existing output integer and error is unchanged.
+Verified against g_math 0.7.7.
+
+### Added
+
+- **Parallel quantized-activation matvecs (`src/actquant.rs`)**:
+  - `NvFp4Matrix::matvec_quantized_par` and `MxFp8Matrix::matvec_quantized_par`
+    via Rayon, bit-identical to `matvec_quantized`.
+- **AArch64 NEON SIMD parity**:
+  - Added `#[cfg(target_arch = "aarch64")]` NEON implementations matching the
+    x86_64 AVX2/SSE2 kernels across all forward SIMD modules (`simd.rs`,
+    `ops.rs`, `tq5.rs`, `ptq1.rs`, `blockscaled.rs`, `rowscaled.rs`,
+    `planar.rs`, `hybrid.rs`, `lowrank.rs`, `actquant.rs`, `lib.rs`). Note:
+    audited against `std::arch::aarch64` signatures; awaits native AArch64
+    hardware/CI execution.
+
+### Changed
+
+- **SIMD `matvec_quantized` kernels (`src/actquant.rs`)**: replaced per-row
+  `dequant_row_exact` + scalar `I512` loops with direct AVX2/NEON block-dot
+  kernels (`_mm_shuffle_epi8` + `_mm256_madd_epi16` for NVFP4; in-register
+  `vpsllvd` E4M3 decode + `_mm256_mul_epi32` for MXFP8) and single-pass `i128`
+  block accumulation with `I512` fallback for >64-bit exponent spreads.
+  Measured at 1024×1024 (i7-7700, 4 cores): NVFP4 **4,817 µs -> 206 µs seq
+  (23.4×) / 68 µs par (70.8×)**; MXFP8 **15.6–17.3 ms -> 441 µs seq (35–39×) /
+  125 µs par (125–139×)**. 100% bit-identical.
+- **Block-scaled decode optimizations (`src/blockscaled.rs`)**:
+  - Interleaved 2-row NVFP4 decode (`row_pair_out` via `nvfp4_tile::<2, 1/2>`
+    and NEON parity) sharing activation vector loads across row pairs.
+  - Per-row MXFP8 exponent class selection (`row_smin`, `row_spread`,
+    `row_class`, 5-entry shared `row_simds`) so an outlier row no longer forces
+    8/15 classes or scalar fallback across the rest of the matrix: 4096×4096
+    outlier-row MXFP8 `matvec_par` **1,902–1,973 µs -> 1,060 µs (1.8× faster)**.
+    100% bit-identical.
+- **`Ptq1Matrix` sign-only fast path (`src/ptq1.rs`)**: 2-row interleaved AVX2
+  `vpsignd` (`dot_block_sign_2rows_avx2`, `dot_block_sign_avx2::<1..=4>`) and
+  NEON parity when prepared activations satisfy `|u| < 2^27` (zero multiplies,
+  zero limb splits, zero scratch, zero outlier passes): 4096×4096 Hadamard-1024
+  `matvec_par` **712–889 µs -> 585 µs (1.22–1.52× faster)**. 100% bit-identical.
+- **`HybridTQ19` codegen pin (`src/hybrid.rs`)**: extracted `#[inline(never)]`
+  2-block/32-weight AVX2 (`reconstruct_blocks_avx2`), SSE2, and NEON
+  reconstruction kernels plus `.with_min_len(64)` Rayon chunking, eliminating
+  build-to-build 38–50% LLVM codegen bistability (**4,115–5,690 µs -> 3,704 µs**,
+  1.11–1.54× faster). 100% bit-identical.
+
+### Validation
+
+- Extended `tests/actquant_validation.rs` with `I512` differential tests across
+  odd block counts, >64-bit MXFP8 exponent spreads, zero activations, both
+  rounding modes, and sequential/parallel parity.
+- All release validation suites (`blockscaled_validation`, `ptq1_validation`,
+  `actquant_validation`, `tq19_validation`, `rowscaled_batch_validation`, etc.)
+  pass against `g_math 0.7.7` from crates.io.
+
 ## [0.1.6] - 2026-11-26
 
 Additive: every released result is unchanged. Verified against g_math 0.7.6

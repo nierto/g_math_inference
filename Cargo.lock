@@ -41,9 +41,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "g_math"
-version = "0.7.6"
+version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68326826cb44b4219753115f3097b2357688f55ded523f09d07cbac67a8ce6d4"
+checksum = "093b43b978fb3b942cd5928ca4a45a2a369efced063caa7360f6030f71c8a242"
 dependencies = [
  "num-bigint",
  "num-integer",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "g_math_inference"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "g_math",
  "rayon",

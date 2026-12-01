@@ -121,11 +121,11 @@ impl RowScaledTQ19 {
     where
         Fixed<S, F>: FixedNum<Storage = S>,
     {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             use super::simd::LIMB_BITS;
             // past 2^16 columns an i64 row sum could overflow: the exact per-row path
-            if batch.is_empty() || self.rows == 0 || self.cols > 1 << 16 || !crate::tq5::avx2_available() {
+            if batch.is_empty() || self.rows == 0 || self.cols > 1 << 16 || !crate::tq5::simd_available() {
                 return false;
             }
             let raws: Option<Vec<&[i32]>> = batch.iter().map(|x| S::as_i32_slice(Fixed::raw_slice(x))).collect();

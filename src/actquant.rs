@@ -27,10 +27,12 @@
 //! They are exact reference paths (scalar): for evaluating the rule's effect
 //! on a model, not yet the hot path.
 
-use crate::bits::decompose_e4m3;
+use crate::bits::{decompose_e4m3, E2M1_X2};
 use crate::exact::round_div_i512;
+use crate::tq5::simd_available;
 use crate::{MxFp8Matrix, NvFp4Matrix};
 use g_math::fixed_point::{Fixed, FixedNum, I512};
+use rayon::prelude::*;
 
 /// E4M3 (OCP "fn") value of a pattern times 2^9: an exact integer.
 fn e4m3_x512(bits: u8) -> i128 {
@@ -225,10 +227,327 @@ where
     Mxfp8Activation { elems, scales, frac: F }
 }
 
+// ---------------------------------------------------------------------------
+// SIMD block dot kernels for quantized activations (Rank 4)
+// ---------------------------------------------------------------------------
+
+/// Scalar exact NVFP4 row sum: `sum_b (mult[w_scales[b]] * a_sx[b]) * dot16(E2M1_X2[code], a_x2)`.
+#[inline]
+fn nvfp4_quant_row_scalar(
+    packed: &[u8],
+    w_scales: &[u8],
+    mult: &[i32; 256],
+    nb: usize,
+    a_x2: &[i8],
+    a_sx: &[i64],
+) -> i128 {
+    let mut row_sum = 0i128;
+    let full = nb / 2;
+    for p in 0..full {
+        let blk = &packed[p * 16..p * 16 + 16];
+        let b0 = 2 * p;
+        let b1 = b0 + 1;
+        let a0 = &a_x2[b0 * 16..b0 * 16 + 16];
+        let a1 = &a_x2[b1 * 16..b1 * 16 + 16];
+        let mut d0 = 0i32;
+        let mut d1 = 0i32;
+        for k in 0..16 {
+            let byte = blk[k];
+            d0 += E2M1_X2[(byte & 0x0F) as usize] as i32 * a0[k] as i32;
+            d1 += E2M1_X2[(byte >> 4) as usize] as i32 * a1[k] as i32;
+        }
+        let s0 = mult[w_scales[b0] as usize] as i64 * a_sx[b0];
+        let s1 = mult[w_scales[b1] as usize] as i64 * a_sx[b1];
+        row_sum += (d0 as i64 * s0) as i128 + (d1 as i64 * s1) as i128;
+    }
+    if nb % 2 == 1 {
+        let b = nb - 1;
+        let blk = &packed[full * 16..full * 16 + 16];
+        let a0 = &a_x2[b * 16..b * 16 + 16];
+        let mut d0 = 0i32;
+        for k in 0..16 {
+            d0 += E2M1_X2[(blk[k] & 0x0F) as usize] as i32 * a0[k] as i32;
+        }
+        let s0 = mult[w_scales[b] as usize] as i64 * a_sx[b];
+        row_sum += (d0 as i64 * s0) as i128;
+    }
+    row_sum
+}
+
+/// AVX2 exact NVFP4 row sum on quantized activations:
+/// decodes 32 E2M1 codes per 16-byte load with `_mm_shuffle_epi8`, dots each
+/// 16-element block with `_mm256_madd_epi16` (exact in `i32`, `|dot| <= 2304`),
+/// and accumulates in `i128` (zero `I512` inside the loop).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn nvfp4_quant_row_avx2(
+    packed: *const u8,
+    w_scales: *const u8,
+    mult: &[i32; 256],
+    nb: usize,
+    a_i16: *const i16,
+    a_sx: *const i64,
+) -> i128 {
+    use std::arch::x86_64::*;
+    const TABLE: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+    let lut = _mm_loadu_si128(TABLE.as_ptr() as *const __m128i);
+    let mask0f = _mm_set1_epi8(0x0F);
+
+    #[inline(always)]
+    unsafe fn hsum8_i32(v: __m256i) -> i32 {
+        let hi = _mm256_extracti128_si256::<1>(v);
+        let lo = _mm256_castsi256_si128(v);
+        let s = _mm_add_epi32(lo, hi);
+        let s = _mm_add_epi32(s, _mm_srli_si128::<8>(s));
+        let s = _mm_add_epi32(s, _mm_srli_si128::<4>(s));
+        _mm_cvtsi128_si32(s)
+    }
+
+    let mut row_sum = 0i128;
+    let full = nb / 2;
+    for p in 0..full {
+        let bytes = _mm_loadu_si128(packed.add(p * 16) as *const __m128i);
+        let lo_nib = _mm_and_si128(bytes, mask0f);
+        let hi_nib = _mm_and_si128(_mm_srli_epi16::<4>(bytes), mask0f);
+
+        let w0 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut, lo_nib));
+        let w1 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut, hi_nib));
+
+        let b0 = 2 * p;
+        let b1 = b0 + 1;
+        let a0 = _mm256_loadu_si256(a_i16.add(b0 * 16) as *const __m256i);
+        let a1 = _mm256_loadu_si256(a_i16.add(b1 * 16) as *const __m256i);
+
+        let d0 = hsum8_i32(_mm256_madd_epi16(w0, a0));
+        let d1 = hsum8_i32(_mm256_madd_epi16(w1, a1));
+
+        let s0 = *mult.get_unchecked(*w_scales.add(b0) as usize) as i64 * *a_sx.add(b0);
+        let s1 = *mult.get_unchecked(*w_scales.add(b1) as usize) as i64 * *a_sx.add(b1);
+        row_sum += (d0 as i64 * s0) as i128 + (d1 as i64 * s1) as i128;
+    }
+    if nb % 2 == 1 {
+        let b = nb - 1;
+        let bytes = _mm_loadu_si128(packed.add(full * 16) as *const __m128i);
+        let lo_nib = _mm_and_si128(bytes, mask0f);
+        let w0 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(lut, lo_nib));
+        let a0 = _mm256_loadu_si256(a_i16.add(b * 16) as *const __m256i);
+        let d0 = hsum8_i32(_mm256_madd_epi16(w0, a0));
+        let s0 = *mult.get_unchecked(*w_scales.add(b) as usize) as i64 * *a_sx.add(b);
+        row_sum += (d0 as i64 * s0) as i128;
+    }
+    row_sum
+}
+
+/// NEON exact NVFP4 row sum on quantized activations.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn nvfp4_quant_row_neon(
+    packed: *const u8,
+    w_scales: *const u8,
+    mult: &[i32; 256],
+    nb: usize,
+    a_x2: *const i8,
+    a_sx: *const i64,
+) -> i128 {
+    use std::arch::aarch64::*;
+    const TABLE: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+    let lut = vld1q_s8(TABLE.as_ptr());
+    let mask0f = vdupq_n_u8(0x0F);
+
+    let mut row_sum = 0i128;
+    let full = nb / 2;
+    for p in 0..full {
+        let bytes = vld1q_u8(packed.add(p * 16));
+        let w0 = vqtbl1q_s8(lut, vandq_u8(bytes, mask0f));
+        let w1 = vqtbl1q_s8(lut, vshrq_n_u8::<4>(bytes));
+        let b0 = 2 * p;
+        let b1 = b0 + 1;
+        let a0 = vld1q_s8(a_x2.add(b0 * 16));
+        let a1 = vld1q_s8(a_x2.add(b1 * 16));
+        let p0 = vmlal_high_s8(vmull_s8(vget_low_s8(w0), vget_low_s8(a0)), w0, a0);
+        let p1 = vmlal_high_s8(vmull_s8(vget_low_s8(w1), vget_low_s8(a1)), w1, a1);
+        let d0 = vaddlvq_s16(p0);
+        let d1 = vaddlvq_s16(p1);
+        let s0 = *mult.get_unchecked(*w_scales.add(b0) as usize) as i64 * *a_sx.add(b0);
+        let s1 = *mult.get_unchecked(*w_scales.add(b1) as usize) as i64 * *a_sx.add(b1);
+        row_sum += (d0 as i64 * s0) as i128 + (d1 as i64 * s1) as i128;
+    }
+    if nb % 2 == 1 {
+        let b = nb - 1;
+        let bytes = vld1q_u8(packed.add(full * 16));
+        let w0 = vqtbl1q_s8(lut, vandq_u8(bytes, mask0f));
+        let a0 = vld1q_s8(a_x2.add(b * 16));
+        let p0 = vmlal_high_s8(vmull_s8(vget_low_s8(w0), vget_low_s8(a0)), w0, a0);
+        let d0 = vaddlvq_s16(p0);
+        let s0 = *mult.get_unchecked(*w_scales.add(b) as usize) as i64 * *a_sx.add(b);
+        row_sum += (d0 as i64 * s0) as i128;
+    }
+    row_sum
+}
+
+/// Scalar 32-element MXFP8 block dot (`|dot| < 2^41`, exact in `i64`).
+#[inline]
+fn mxfp8_blk32_scalar(w_elems: &[u8], a_vals: &[i32], elem_tbl: &[i32; 256]) -> i64 {
+    let mut s = 0i64;
+    for j in 0..32 {
+        s += elem_tbl[w_elems[j] as usize] as i64 * a_vals[j] as i64;
+    }
+    s
+}
+
+/// AVX2 32-element MXFP8 block dot: decodes 8 finite E4M3 weights at a time
+/// in registers via `vpsllvd` (no gather) and accumulates exact 64-bit products
+/// with `_mm256_mul_epi32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mxfp8_blk32_avx2(w_elems: *const u8, a_vals: *const i32) -> i64 {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let one = _mm256_set1_epi32(1);
+    let m7 = _mm256_set1_epi32(7);
+    let m8 = _mm256_set1_epi32(8);
+    let m15 = _mm256_set1_epi32(15);
+
+    let mut acc_even = zero;
+    let mut acc_odd = zero;
+    let mut off = 0usize;
+    while off < 32 {
+        let raw8 = _mm_loadl_epi64(w_elems.add(off) as *const __m128i);
+        let b32 = _mm256_cvtepu8_epi32(raw8);
+        let e = _mm256_and_si256(_mm256_srli_epi32::<3>(b32), m15);
+        let is_norm = _mm256_cmpgt_epi32(e, zero);
+        let mant = _mm256_or_si256(_mm256_and_si256(b32, m7), _mm256_and_si256(is_norm, m8));
+        let sh = _mm256_max_epi32(_mm256_sub_epi32(e, one), zero);
+        let mag = _mm256_sllv_epi32(mant, sh);
+        let sign = _mm256_srai_epi32::<31>(_mm256_slli_epi32::<24>(b32));
+        let w = _mm256_sub_epi32(_mm256_xor_si256(mag, sign), sign);
+
+        let av = _mm256_loadu_si256(a_vals.add(off) as *const __m256i);
+        acc_even = _mm256_add_epi64(acc_even, _mm256_mul_epi32(w, av));
+        acc_odd = _mm256_add_epi64(
+            acc_odd,
+            _mm256_mul_epi32(_mm256_srli_epi64::<32>(w), _mm256_srli_epi64::<32>(av)),
+        );
+        off += 8;
+    }
+    let sum = _mm256_add_epi64(acc_even, acc_odd);
+    let hi = _mm256_extracti128_si256::<1>(sum);
+    let lo = _mm256_castsi256_si128(sum);
+    let s2 = _mm_add_epi64(lo, hi);
+    _mm_cvtsi128_si64(s2) + _mm_extract_epi64::<1>(s2)
+}
+
+/// NEON 32-element MXFP8 block dot (exact `i64`).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn mxfp8_blk32_neon(w_elems: *const u8, a_vals: *const i32, elem_tbl: &[i32; 256]) -> i64 {
+    use std::arch::aarch64::*;
+    let mut acc = vdupq_n_s64(0);
+    let mut off = 0usize;
+    while off < 32 {
+        let w_arr = [
+            *elem_tbl.get_unchecked(*w_elems.add(off) as usize),
+            *elem_tbl.get_unchecked(*w_elems.add(off + 1) as usize),
+            *elem_tbl.get_unchecked(*w_elems.add(off + 2) as usize),
+            *elem_tbl.get_unchecked(*w_elems.add(off + 3) as usize),
+        ];
+        let wv = vld1q_s32(w_arr.as_ptr());
+        let av = vld1q_s32(a_vals.add(off));
+        acc = vmlal_s32(acc, vget_low_s32(wv), vget_low_s32(av));
+        acc = vmlal_high_s32(acc, wv, av);
+        off += 4;
+    }
+    vaddvq_s64(acc)
+}
+
+#[inline]
+fn mxfp8_quant_row_finish<const F: u32>(
+    w_elems: &[u8],
+    w_scales: &[u8],
+    a_vals: &[i32],
+    a_scales: &[u8],
+    rounding: crate::Rounding,
+    use_simd: bool,
+) -> Fixed<i32, F>
+where
+    Fixed<i32, F>: FixedNum<Storage = i32>,
+{
+    let nb = w_scales.len();
+    let elem_tbl = MxFp8Matrix::elem_table_ref();
+    let mut blk_dots = [0i64; 256];
+    let mut blk_exps = [0i32; 256];
+    let mut heap_dots: Vec<i64>;
+    let mut heap_exps: Vec<i32>;
+    let (dots, exps): (&mut [i64], &mut [i32]) = if nb <= 256 {
+        (&mut blk_dots[..nb], &mut blk_exps[..nb])
+    } else {
+        heap_dots = vec![0i64; nb];
+        heap_exps = vec![0i32; nb];
+        (&mut heap_dots, &mut heap_exps)
+    };
+
+    let mut emin = i32::MAX;
+    let mut emax = i32::MIN;
+    let base_bias = F as i32 - 272; // -136 - 127 - 9 + F
+
+    for b in 0..nb {
+        let d = if use_simd {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: simd_available() verified AVX2; b * 32 + 32 <= cols.
+            unsafe {
+                mxfp8_blk32_avx2(w_elems.as_ptr().add(b * 32), a_vals.as_ptr().add(b * 32))
+            }
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON available on aarch64; b * 32 + 32 <= cols.
+            unsafe {
+                mxfp8_blk32_neon(w_elems.as_ptr().add(b * 32), a_vals.as_ptr().add(b * 32), elem_tbl)
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                mxfp8_blk32_scalar(&w_elems[b * 32..b * 32 + 32], &a_vals[b * 32..b * 32 + 32], elem_tbl)
+            }
+        } else {
+            mxfp8_blk32_scalar(&w_elems[b * 32..b * 32 + 32], &a_vals[b * 32..b * 32 + 32], elem_tbl)
+        };
+        dots[b] = d;
+        if d != 0 {
+            let e = w_scales[b] as i32 + a_scales[b] as i32 + base_bias;
+            exps[b] = e;
+            emin = emin.min(e);
+            emax = emax.max(e);
+        }
+    }
+
+    if emin == i32::MAX {
+        return Fixed::from_raw(0);
+    }
+
+    let s = if (emax - emin) <= 64 {
+        let mut acc = 0i128;
+        for b in 0..nb {
+            if dots[b] != 0 {
+                acc += (dots[b] as i128) << (exps[b] - emin) as u32;
+            }
+        }
+        I512::from(acc)
+    } else {
+        let mut acc = I512::from(0i128);
+        for b in 0..nb {
+            if dots[b] != 0 {
+                acc = acc + (I512::from(dots[b] as i128) << (exps[b] - emin) as usize);
+            }
+        }
+        acc
+    };
+    let v = crate::exact::round_shift_i512(s, emin, rounding);
+    Fixed::from_raw(crate::exact::narrow_wide::<i32>(v, "MxFp8Matrix::matvec_quantized"))
+}
+
 impl NvFp4Matrix {
     /// `W x` on NVFP4-quantised activations ([`quantize_nvfp4`]): the exact
     /// sum over both quantised operands, rounded once to the activations'
-    /// format by the matrix's rounding mode. Scalar (a reference path).
+    /// format by the matrix's rounding mode. Accelerated via AVX2/NEON block
+    /// dot kernels (bit-identical to the scalar `I512` reference).
     ///
     /// # Panics
     /// Panics on a length mismatch or a result beyond the storage range.
@@ -236,35 +555,84 @@ impl NvFp4Matrix {
     where
         Fixed<i32, F>: FixedNum<Storage = i32>,
     {
+        self.matvec_quantized_impl(a, false)
+    }
+
+    /// Parallel version of [`NvFp4Matrix::matvec_quantized`] across matrix rows
+    /// via Rayon (bit-identical to sequential).
+    ///
+    /// # Panics
+    /// Panics on a length mismatch or a result beyond the storage range.
+    pub fn matvec_quantized_par<const F: u32>(&self, a: &Nvfp4Activation) -> Vec<Fixed<i32, F>>
+    where
+        Fixed<i32, F>: FixedNum<Storage = i32>,
+    {
+        self.matvec_quantized_impl(a, true)
+    }
+
+    fn matvec_quantized_impl<const F: u32>(&self, a: &Nvfp4Activation, parallel: bool) -> Vec<Fixed<i32, F>>
+    where
+        Fixed<i32, F>: FixedNum<Storage = i32>,
+    {
         assert_eq!(a.codes_x2.len(), self.cols(), "matvec_quantized: activation length mismatch");
-        let sx: Vec<i128> = a.scales.iter().map(|&s| e4m3_x512(s)).collect();
-        (0..self.rows())
-            .map(|r| {
-                // weight = nums[c] * 2^e / den; activation = x2/2 * s512/512 * amax/1536
-                let (nums, e, den) = self.dequant_row_exact(r);
-                let mut s = I512::from(0i128);
-                for b in 0..self.cols() / 16 {
-                    let mut blk = 0i128;
-                    for j in b * 16..b * 16 + 16 {
-                        blk += nums[j] as i128 * a.codes_x2[j] as i128;
-                    }
-                    s = s + I512::from(blk) * I512::from(sx[b]);
+        if a.amax_raw == 0 || self.rows() == 0 {
+            return vec![Fixed::from_raw(0); self.rows()];
+        }
+        let (nb, pairs, packed, scales, mult, finish_num, finish_shift, finish_den) = self.actquant_parts();
+        let sx: Vec<i64> = a.scales.iter().map(|&s| e4m3_x512(s) as i64).collect();
+        let use_simd = simd_available();
+        #[cfg(target_arch = "x86_64")]
+        let a_i16: Vec<i16> = if use_simd { a.codes_x2.iter().map(|&v| v as i16).collect() } else { Vec::new() };
+        let num_factor = I512::from(finish_num) * I512::from(a.amax_raw as i128);
+        let den_base = I512::from(finish_den as i128) * I512::from(2i128 * 512 * 1536);
+        let (den_shifted, lshift) = if finish_shift >= 0 {
+            (den_base, finish_shift as usize)
+        } else {
+            (den_base << (-finish_shift) as usize, 0usize)
+        };
+        let rounding = self.rounding();
+        let eval_row = |r: usize| -> Fixed<i32, F> {
+            let p_row = &packed[r * pairs * 16..(r + 1) * pairs * 16];
+            let s_row = &scales[r * nb..(r + 1) * nb];
+            let row_sum = if use_simd {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: simd_available() checked AVX2; all slices match row dimensions.
+                unsafe {
+                    nvfp4_quant_row_avx2(p_row.as_ptr(), s_row.as_ptr(), mult, nb, a_i16.as_ptr(), sx.as_ptr())
                 }
-                // y raw = s * 2^e / den * amax_raw / (2 * 512 * 1536)
-                let n = s * I512::from(a.amax_raw as i128);
-                let d = I512::from(den as i128) * I512::from(2i128 * 512 * 1536);
-                let (n, d) = if e >= 0 { (n << e as usize, d) } else { (n, d << (-e) as usize) };
-                let v = round_div_i512(n, d, self.rounding());
-                Fixed::from_raw(crate::exact::narrow_wide::<i32>(v, "NvFp4Matrix::matvec_quantized"))
-            })
-            .collect()
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: NEON available on aarch64; all slices match row dimensions.
+                unsafe {
+                    nvfp4_quant_row_neon(p_row.as_ptr(), s_row.as_ptr(), mult, nb, a.codes_x2.as_ptr(), sx.as_ptr())
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                {
+                    nvfp4_quant_row_scalar(p_row, s_row, mult, nb, &a.codes_x2, &sx)
+                }
+            } else {
+                nvfp4_quant_row_scalar(p_row, s_row, mult, nb, &a.codes_x2, &sx)
+            };
+            let n = if lshift > 0 {
+                (I512::from(row_sum) * num_factor) << lshift
+            } else {
+                I512::from(row_sum) * num_factor
+            };
+            let v = round_div_i512(n, den_shifted, rounding);
+            Fixed::from_raw(crate::exact::narrow_wide::<i32>(v, "NvFp4Matrix::matvec_quantized"))
+        };
+        if parallel {
+            (0..self.rows()).into_par_iter().map(eval_row).collect()
+        } else {
+            (0..self.rows()).map(eval_row).collect()
+        }
     }
 }
 
 impl MxFp8Matrix {
     /// `W x` on MXFP8-quantised activations ([`quantize_mxfp8`]): the exact
     /// sum over both quantised operands, rounded once by the matrix's
-    /// rounding mode. Scalar (a reference path).
+    /// rounding mode. Accelerated via AVX2/NEON block dot kernels (bit-identical
+    /// to the scalar `I512` reference).
     ///
     /// # Panics
     /// Panics on a length or format mismatch or a result beyond the storage range.
@@ -272,25 +640,42 @@ impl MxFp8Matrix {
     where
         Fixed<i32, F>: FixedNum<Storage = i32>,
     {
+        self.matvec_quantized_impl(a, false)
+    }
+
+    /// Parallel version of [`MxFp8Matrix::matvec_quantized`] across matrix rows
+    /// via Rayon (bit-identical to sequential).
+    ///
+    /// # Panics
+    /// Panics on a length or format mismatch or a result beyond the storage range.
+    pub fn matvec_quantized_par<const F: u32>(&self, a: &Mxfp8Activation) -> Vec<Fixed<i32, F>>
+    where
+        Fixed<i32, F>: FixedNum<Storage = i32>,
+    {
+        self.matvec_quantized_impl(a, true)
+    }
+
+    fn matvec_quantized_impl<const F: u32>(&self, a: &Mxfp8Activation, parallel: bool) -> Vec<Fixed<i32, F>>
+    where
+        Fixed<i32, F>: FixedNum<Storage = i32>,
+    {
         assert_eq!(a.elems.len(), self.cols(), "matvec_quantized: activation length mismatch");
         assert_eq!(a.frac, F, "matvec_quantized: activations quantised at another format");
-        (0..self.rows())
-            .map(|r| {
-                // weight = w * 2^ew; activation = E4M3(x) * 2^(sx - 127), as raw * 2^F
-                let wts = self.dequant_row_exact(r);
-                let terms: Vec<(i128, i32)> = (0..self.cols())
-                    .map(|c| {
-                        let (w, ew) = wts[c];
-                        let xv = e4m3_x512(a.elems[c]); // E4M3 * 2^9
-                        (w as i128 * xv, ew + a.scales[c / 32] as i32 - 127 - 9 + F as i32)
-                    })
-                    .collect();
-                let emin = terms.iter().filter(|t| t.0 != 0).map(|t| t.1).min().unwrap_or(0);
-                let s = terms.iter().fold(I512::from(0i128), |acc, &(v, e)| if v == 0 { acc } else { acc + (I512::from(v) << (e - emin) as usize) });
-                let v = crate::exact::round_shift_i512(s, emin, self.rounding());
-                Fixed::from_raw(crate::exact::narrow_wide::<i32>(v, "MxFp8Matrix::matvec_quantized"))
-            })
-            .collect()
+        if self.rows() == 0 {
+            return Vec::new();
+        }
+        let a_vals: Vec<i32> = a.elems.iter().map(|&b| e4m3_x512(b) as i32).collect();
+        let use_simd = simd_available();
+        let rounding = self.rounding();
+        let eval_row = |r: usize| -> Fixed<i32, F> {
+            let (w_elems, w_scales) = self.row(r);
+            mxfp8_quant_row_finish::<F>(w_elems, w_scales, &a_vals, &a.scales, rounding, use_simd)
+        };
+        if parallel {
+            (0..self.rows()).into_par_iter().map(eval_row).collect()
+        } else {
+            (0..self.rows()).map(eval_row).collect()
+        }
     }
 }
 

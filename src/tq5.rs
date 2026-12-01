@@ -105,6 +105,149 @@ pub(crate) fn avx2_available() -> bool {
     }
 }
 
+/// Whether hardware SIMD kernels (AVX2 on x86_64 or baseline NEON on aarch64)
+/// are usable on this machine.
+pub(crate) fn simd_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        avx2_available()
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_split_neon(row: &[i8], xs: &SplitActivation) -> i64 {
+    use std::arch::aarch64::*;
+    let n = row.len();
+    let (lo, hi) = (&xs.lo, &xs.hi);
+    let mut total: i64 = 0;
+    let mut i = 0usize;
+    let vec_end = n / 16 * 16;
+    while i < vec_end {
+        let block_end = (i + 64 * 16).min(vec_end);
+        let mut lo_a = vdupq_n_s32(0);
+        let mut lo_b = vdupq_n_s32(0);
+        let mut hi_a = vdupq_n_s32(0);
+        let mut hi_b = vdupq_n_s32(0);
+        while i < block_end {
+            let c = vld1q_s8(row.as_ptr().add(i));
+            let c0 = vmovl_s8(vget_low_s8(c));
+            let c1 = vmovl_high_s8(c);
+            let c0_lo = vget_low_s16(c0);
+            let c1_lo = vget_low_s16(c1);
+            let l0 = vld1q_s16(lo.as_ptr().add(i));
+            let l1 = vld1q_s16(lo.as_ptr().add(i + 8));
+            let h0 = vld1q_s16(hi.as_ptr().add(i));
+            let h1 = vld1q_s16(hi.as_ptr().add(i + 8));
+            lo_a = vmlal_s16(lo_a, c0_lo, vget_low_s16(l0));
+            lo_a = vmlal_high_s16(lo_a, c0, l0);
+            lo_b = vmlal_s16(lo_b, c1_lo, vget_low_s16(l1));
+            lo_b = vmlal_high_s16(lo_b, c1, l1);
+            hi_a = vmlal_s16(hi_a, c0_lo, vget_low_s16(h0));
+            hi_a = vmlal_high_s16(hi_a, c0, h0);
+            hi_b = vmlal_s16(hi_b, c1_lo, vget_low_s16(h1));
+            hi_b = vmlal_high_s16(hi_b, c1, h1);
+            i += 16;
+        }
+        let sum_lo = vaddvq_s64(vpadalq_s32(vpadalq_s32(vdupq_n_s64(0), lo_a), lo_b));
+        let sum_hi = vaddvq_s64(vpadalq_s32(vpadalq_s32(vdupq_n_s64(0), hi_a), hi_b));
+        total += sum_lo + (sum_hi << 16);
+    }
+    for k in vec_end..n {
+        total += row[k] as i64 * (lo[k] as i64 + ((hi[k] as i64) << 16));
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_lo_neon(row: &[i8], lo: &[i16]) -> i64 {
+    use std::arch::aarch64::*;
+    let n = row.len();
+    let mut total: i64 = 0;
+    let mut i = 0usize;
+    let vec_end = n / 16 * 16;
+    while i < vec_end {
+        let block_end = (i + 64 * 16).min(vec_end);
+        let mut acc_a = vdupq_n_s32(0);
+        let mut acc_b = vdupq_n_s32(0);
+        while i < block_end {
+            let c = vld1q_s8(row.as_ptr().add(i));
+            let c0 = vmovl_s8(vget_low_s8(c));
+            let c1 = vmovl_high_s8(c);
+            let l0 = vld1q_s16(lo.as_ptr().add(i));
+            let l1 = vld1q_s16(lo.as_ptr().add(i + 8));
+            acc_a = vmlal_s16(acc_a, vget_low_s16(c0), vget_low_s16(l0));
+            acc_a = vmlal_high_s16(acc_a, c0, l0);
+            acc_b = vmlal_s16(acc_b, vget_low_s16(c1), vget_low_s16(l1));
+            acc_b = vmlal_high_s16(acc_b, c1, l1);
+            i += 16;
+        }
+        total += vaddvq_s64(vpadalq_s32(vpadalq_s32(vdupq_n_s64(0), acc_a), acc_b));
+    }
+    for k in vec_end..n {
+        total += row[k] as i64 * lo[k] as i64;
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn tile_lo_neon<const R: usize, const T: usize>(rows: [&[i8]; R], los: [&[i16]; T], n: usize) -> [[i64; T]; R] {
+    use std::arch::aarch64::*;
+    let vec_end = n / 16 * 16;
+    let mut i = 0usize;
+    let mut total = [[0i64; T]; R];
+    while i < vec_end {
+        let block_end = (i + 64 * 16).min(vec_end);
+        let mut acc_a = [[vdupq_n_s32(0); T]; R];
+        let mut acc_b = [[vdupq_n_s32(0); T]; R];
+        while i < block_end {
+            let mut c0 = [vdupq_n_s16(0); R];
+            let mut c1 = [vdupq_n_s16(0); R];
+            for r in 0..R {
+                let c = vld1q_s8(rows[r].as_ptr().add(i));
+                c0[r] = vmovl_s8(vget_low_s8(c));
+                c1[r] = vmovl_high_s8(c);
+            }
+            for t in 0..T {
+                let l0 = vld1q_s16(los[t].as_ptr().add(i));
+                let l1 = vld1q_s16(los[t].as_ptr().add(i + 8));
+                let l0_lo = vget_low_s16(l0);
+                let l1_lo = vget_low_s16(l1);
+                for r in 0..R {
+                    acc_a[r][t] = vmlal_s16(acc_a[r][t], vget_low_s16(c0[r]), l0_lo);
+                    acc_a[r][t] = vmlal_high_s16(acc_a[r][t], c0[r], l0);
+                    acc_b[r][t] = vmlal_s16(acc_b[r][t], vget_low_s16(c1[r]), l1_lo);
+                    acc_b[r][t] = vmlal_high_s16(acc_b[r][t], c1[r], l1);
+                }
+            }
+            i += 16;
+        }
+        for r in 0..R {
+            for t in 0..T {
+                total[r][t] += vaddvq_s64(vpadalq_s32(vpadalq_s32(vdupq_n_s64(0), acc_a[r][t]), acc_b[r][t]));
+            }
+        }
+    }
+    for k in vec_end..n {
+        for r in 0..R {
+            for t in 0..T {
+                total[r][t] += rows[r][k] as i64 * los[t][k] as i64;
+            }
+        }
+    }
+    total
+}
+
 /// `sum(code * x)` from the split halves: `sum(code * lo) + (sum(code * hi) << 16)`.
 /// Each product is below 2^22 (|code| <= 121, |half| <= 2^15); a 16-bit multiply-add
 /// pairs two, and a 32-bit lane takes at most 64 of those before widening, so no partial
@@ -328,6 +471,17 @@ impl RowScaledTQ5 {
                 };
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(xs) = split {
+            // SAFETY: NEON is baseline on aarch64; slices share the length.
+            return unsafe {
+                if xs.sparse() {
+                    dot_lo_neon(row, &xs.lo) + xs.hi_correction(row)
+                } else {
+                    dot_split_neon(row, xs)
+                }
+            };
+        }
         Self::dot(row, x)
     }
 
@@ -431,7 +585,7 @@ impl RowScaledTQ5 {
         let sink = super::ops::BatchOut::new(out, rows, batch.len(), "RowScaledTQ5::matvec_batch_par_into");
         let splits: Vec<Option<SplitActivation>> =
             batch.iter().map(|x| SplitActivation::new(x)).collect();
-        let tile_ok = cfg!(target_arch = "x86_64") && avx2_available();
+        let tile_ok = simd_available();
         let (fast, slow): (Vec<usize>, Vec<usize>) = (0..batch.len())
             .partition(|&k| tile_ok && splits[k].as_ref().is_some_and(|s| s.sparse()));
         let row = |r: usize| &self.data[r * cols..(r + 1) * cols];
@@ -458,6 +612,17 @@ impl RowScaledTQ5 {
                             3 => { let a = tile_lo::<TILE_R, 3>(rs, [lo(0), lo(1), lo(2)], cols); for r in 0..TILE_R { acc[r][..3].copy_from_slice(&a[r]); } }
                             2 => { let a = tile_lo::<TILE_R, 2>(rs, [lo(0), lo(1)], cols); for r in 0..TILE_R { acc[r][..2].copy_from_slice(&a[r]); } }
                             _ => { let a = tile_lo::<TILE_R, 1>(rs, [lo(0)], cols); for r in 0..TILE_R { acc[r][0] = a[r][0]; } }
+                        }
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    // SAFETY: NEON is baseline on aarch64; rows and activations have `cols` elements.
+                    unsafe {
+                        let lo = |t: usize| &splits[blk[t]].as_ref().unwrap().lo[..];
+                        match blk.len() {
+                            4 => acc = tile_lo_neon::<TILE_R, 4>(rs, [lo(0), lo(1), lo(2), lo(3)], cols),
+                            3 => { let a = tile_lo_neon::<TILE_R, 3>(rs, [lo(0), lo(1), lo(2)], cols); for r in 0..TILE_R { acc[r][..3].copy_from_slice(&a[r]); } }
+                            2 => { let a = tile_lo_neon::<TILE_R, 2>(rs, [lo(0), lo(1)], cols); for r in 0..TILE_R { acc[r][..2].copy_from_slice(&a[r]); } }
+                            _ => { let a = tile_lo_neon::<TILE_R, 1>(rs, [lo(0)], cols); for r in 0..TILE_R { acc[r][0] = a[r][0]; } }
                         }
                     }
                     for (t, &k) in blk.iter().enumerate() {
