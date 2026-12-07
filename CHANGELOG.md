@@ -3,6 +3,15 @@
 All notable changes to g_math_inference are documented in this file. Each
 release names the g_math version it was verified against.
 
+## [0.1.8] - 2026-12-07
+
+Verified against g_math 0.7.8.
+
+### Security / Soundness
+
+- **Runtime bounds checks before unsafe SIMD:** replaced `debug_assert!` with runtime `assert!` bounds checks ahead of unsafe AVX2/NEON kernels in `tq19_dot`, `trit_dot`, and sibling `hybrid`, `planar`, and `blockscaled` kernels (audit #18).
+- **Activation scale bounds assertions:** enforced `scales.len()` checks in `Nvfp4Activation`, `Mxfp8Activation`, and `mxfp8_quant_row_finish` to prevent release-mode SIGSEGV on empty or short scale slices (audit #19).
+
 ## [0.1.7] - 2026-12-01
 
 Additive and bit-identical: every existing output integer and error is unchanged.
