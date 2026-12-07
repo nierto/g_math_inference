@@ -405,7 +405,7 @@ impl PlanarTQ19 {
     /// writes 8 lanes per 5-weight step (lanes 5..8 of each LUT entry are
     /// zero), overhanging up to 7 slots past the last real column.
     pub(crate) fn reconstruct_row_into(&self, row: usize, buf: &mut [i16]) {
-        debug_assert!(buf.len() >= self.cols + 7);
+        assert!(buf.len() >= self.cols + 7);
         buf.fill(0);
         let bytes_per_row = (self.cols + 4) / 5;
 

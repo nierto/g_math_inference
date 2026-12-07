@@ -473,6 +473,10 @@ where
     Fixed<i32, F>: FixedNum<Storage = i32>,
 {
     let nb = w_scales.len();
+    assert!(
+        w_elems.len() >= nb * 32 && a_vals.len() >= nb * 32 && a_scales.len() >= nb,
+        "mxfp8_quant_row_finish: slice length mismatch"
+    );
     let elem_tbl = MxFp8Matrix::elem_table_ref();
     let mut blk_dots = [0i64; 256];
     let mut blk_exps = [0i32; 256];
@@ -574,11 +578,12 @@ impl NvFp4Matrix {
     where
         Fixed<i32, F>: FixedNum<Storage = i32>,
     {
+        let (nb, pairs, packed, scales, mult, finish_num, finish_shift, finish_den) = self.actquant_parts();
         assert_eq!(a.codes_x2.len(), self.cols(), "matvec_quantized: activation length mismatch");
+        assert_eq!(a.scales.len(), nb, "matvec_quantized: activation scales length mismatch");
         if a.amax_raw == 0 || self.rows() == 0 {
             return vec![Fixed::from_raw(0); self.rows()];
         }
-        let (nb, pairs, packed, scales, mult, finish_num, finish_shift, finish_den) = self.actquant_parts();
         let sx: Vec<i64> = a.scales.iter().map(|&s| e4m3_x512(s) as i64).collect();
         let use_simd = simd_available();
         #[cfg(target_arch = "x86_64")]
@@ -660,6 +665,7 @@ impl MxFp8Matrix {
         Fixed<i32, F>: FixedNum<Storage = i32>,
     {
         assert_eq!(a.elems.len(), self.cols(), "matvec_quantized: activation length mismatch");
+        assert_eq!(a.scales.len(), self.cols() / 32, "matvec_quantized: activation scales length mismatch");
         assert_eq!(a.frac, F, "matvec_quantized: activations quantised at another format");
         if self.rows() == 0 {
             return Vec::new();

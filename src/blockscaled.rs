@@ -323,7 +323,7 @@ impl NvFp4Matrix {
 
     #[inline(always)]
     fn row_ptrs(&self, r: usize) -> (*const u8, *const u8) {
-        debug_assert!(r < self.rows);
+        assert!(r < self.rows);
         // SAFETY: r < rows; both offsets are within the vectors
         unsafe { (self.packed.as_ptr().add(r * self.pairs * 16), self.scales.as_ptr().add(r * self.nb)) }
     }

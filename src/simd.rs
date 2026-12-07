@@ -30,6 +30,7 @@ pub(crate) unsafe fn tq19_dot_avx2(
     weights: &[i16],
     activations: &[i32],
 ) -> i64 {
+    assert_eq!(weights.len(), activations.len(), "tq19_dot_avx2: length mismatch");
     let n = weights.len();
     let chunks = n / 8;
 
@@ -95,6 +96,7 @@ pub(crate) unsafe fn trit_dot_avx2(
     trits: &[i8],
     activations: &[i32],
 ) -> i64 {
+    assert_eq!(trits.len(), activations.len(), "trit_dot_avx2: length mismatch");
     let n = trits.len();
     let chunks = n / 8;
 
@@ -343,6 +345,7 @@ mod neon {
     /// as the scalar and AVX2 paths.
     #[target_feature(enable = "neon")]
     pub(crate) unsafe fn tq19_dot_neon(weights: &[i16], activations: &[i32]) -> i64 {
+        assert_eq!(weights.len(), activations.len(), "tq19_dot_neon: length mismatch");
         let n = weights.len();
         let chunks = n / 8;
         let mut acc0 = vdupq_n_s64(0);
@@ -375,6 +378,7 @@ mod neon {
     /// without overflow checks.
     #[target_feature(enable = "neon")]
     pub(crate) unsafe fn trit_dot_neon(trits: &[i8], activations: &[i32]) -> i64 {
+        assert_eq!(trits.len(), activations.len(), "trit_dot_neon: length mismatch");
         let n = trits.len();
         let chunks = n / 8;
         let mut acc0 = vdupq_n_s64(0);

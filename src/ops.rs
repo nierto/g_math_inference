@@ -394,7 +394,7 @@ pub(crate) fn tq19_dot_r<S: TqWord, const F: u32>(weights: &[i16], activations: 
 where
     Fixed<S, F>: FixedNum<Storage = S>,
 {
-    debug_assert_eq!(weights.len(), activations.len());
+    assert_eq!(weights.len(), activations.len(), "tq19_dot: weights and activations length mismatch");
     narrow_to_storage::<S, F>(div_scale::<S>(tq19_dot_compute::<S, F>(weights, activations), r))
 }
 
@@ -403,7 +403,7 @@ pub(crate) fn tq19_dot_q2f_r<S: WideOutput, const F: u32>(weights: &[i16], activ
 where
     Fixed<S, F>: FixedNum<Storage = S>,
 {
-    debug_assert_eq!(weights.len(), activations.len());
+    assert_eq!(weights.len(), activations.len(), "tq19_dot_q2f: weights and activations length mismatch");
     wide_output_r::<S, F>(r, tq19_dot_compute::<S, F>(weights, activations))
 }
 
@@ -463,6 +463,7 @@ fn tq19_dot_compute<S: TqWord, const F: u32>(weights: &[i16], activations: &[Fix
 where
     Fixed<S, F>: FixedNum<Storage = S>,
 {
+    assert_eq!(weights.len(), activations.len(), "tq19_dot: weights and activations length mismatch");
     if let Some(acc) = S::tq19_dot_fast(weights, Fixed::raw_slice(activations)) {
         return acc;
     }
@@ -479,6 +480,7 @@ fn trit_dot_compute<S: TqWord, const F: u32>(trits: &[i8], activations: &[Fixed<
 where
     Fixed<S, F>: FixedNum<Storage = S>,
 {
+    assert_eq!(trits.len(), activations.len(), "trit_dot: trits and activations length mismatch");
     if let Some(acc) = S::trit_dot_fast(trits, Fixed::raw_slice(activations)) {
         return acc;
     }
@@ -495,12 +497,12 @@ where
 }
 
 /// TQ1.9 dot: `sum(w[i] * a[i]) / SCALE` at compute tier.
-/// Panics if the result exceeds storage.
+/// Panics if lengths differ or the result exceeds storage.
 pub fn tq19_dot<S: TqWord, const F: u32>(weights: &[i16], activations: &[Fixed<S, F>]) -> Fixed<S, F>
 where
     Fixed<S, F>: FixedNum<Storage = S>,
 {
-    debug_assert_eq!(weights.len(), activations.len());
+    assert_eq!(weights.len(), activations.len(), "tq19_dot: weights and activations length mismatch");
     let acc = tq19_dot_compute::<S, F>(weights, activations);
     narrow_to_storage::<S, F>(acc.divmod(compute_scale::<S>()).0)
 }
@@ -513,17 +515,17 @@ pub fn tq19_dot_q2f<S: WideOutput, const F: u32>(weights: &[i16], activations: &
 where
     Fixed<S, F>: FixedNum<Storage = S>,
 {
-    debug_assert_eq!(weights.len(), activations.len());
+    assert_eq!(weights.len(), activations.len(), "tq19_dot_q2f: weights and activations length mismatch");
     wide_output::<S, F>(tq19_dot_compute::<S, F>(weights, activations))
 }
 
 /// Zero-multiply trit dot for pre-decoded trits.
-/// Panics if the result exceeds storage.
+/// Panics if lengths differ or the result exceeds storage.
 pub fn trit_dot<S: TqWord, const F: u32>(trits: &[i8], activations: &[Fixed<S, F>]) -> Fixed<S, F>
 where
     Fixed<S, F>: FixedNum<Storage = S>,
 {
-    debug_assert_eq!(trits.len(), activations.len());
+    assert_eq!(trits.len(), activations.len(), "trit_dot: trits and activations length mismatch");
     narrow_to_storage::<S, F>(trit_dot_compute::<S, F>(trits, activations))
 }
 

@@ -225,7 +225,7 @@ impl HybridTQ19 {
         let blocks_per_row = (self.cols + BLOCK_WEIGHTS - 1) / BLOCK_WEIGHTS;
         let bytes_per_row = blocks_per_row * BLOCK_BYTES;
         let row_bytes = &self.packed[row * bytes_per_row..(row + 1) * bytes_per_row];
-        debug_assert!(buf.len() >= blocks_per_row * BLOCK_WEIGHTS);
+        assert!(buf.len() >= blocks_per_row * BLOCK_WEIGHTS);
 
         #[cfg(target_arch = "x86_64")]
         {
