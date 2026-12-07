@@ -193,6 +193,10 @@ impl HybridTQ19 {
 
     /// Construct from raw parts (consumer deserialization). The parts must
     /// have been produced by [`HybridTQ19::from_tq19`] for the same shape.
+    ///
+    /// # Panics
+    /// Panics if any buffer length, CSR row pointer, column index, or high
+    /// correction value violates the format invariants.
     pub fn from_parts(
         rows: usize,
         cols: usize,
@@ -201,6 +205,54 @@ impl HybridTQ19 {
         hi_cols: Vec<u32>,
         hi_vals: Vec<i8>,
     ) -> Self {
+        let blocks_per_row = cols
+            .checked_add(BLOCK_WEIGHTS - 1)
+            .expect("HybridTQ19::from_parts: cols overflow")
+            / BLOCK_WEIGHTS;
+        let bytes_per_row = blocks_per_row
+            .checked_mul(BLOCK_BYTES)
+            .expect("HybridTQ19::from_parts: bytes_per_row overflow");
+        let expected_packed = rows
+            .checked_mul(bytes_per_row)
+            .expect("HybridTQ19::from_parts: packed length overflow");
+        assert_eq!(
+            packed.len(),
+            expected_packed,
+            "HybridTQ19::from_parts: packed length mismatch"
+        );
+        let expected_ptrs = rows
+            .checked_add(1)
+            .expect("HybridTQ19::from_parts: rows overflow");
+        assert_eq!(
+            hi_row_ptr.len(),
+            expected_ptrs,
+            "HybridTQ19::from_parts: hi_row_ptr length mismatch"
+        );
+        assert_eq!(
+            hi_cols.len(),
+            hi_vals.len(),
+            "HybridTQ19::from_parts: hi_cols/hi_vals length mismatch"
+        );
+        assert_eq!(
+            hi_row_ptr[0], 0,
+            "HybridTQ19::from_parts: hi_row_ptr[0] must be 0"
+        );
+        assert!(
+            hi_row_ptr.windows(2).all(|w| w[0] <= w[1]),
+            "HybridTQ19::from_parts: hi_row_ptr must be monotonically non-decreasing"
+        );
+        assert!(
+            (*hi_row_ptr.last().unwrap() as usize) <= hi_cols.len(),
+            "HybridTQ19::from_parts: hi_row_ptr end exceeds hi_cols length"
+        );
+        assert!(
+            hi_cols.iter().all(|&c| (c as usize) < cols),
+            "HybridTQ19::from_parts: hi_cols entry out of bounds (>= cols)"
+        );
+        assert!(
+            hi_vals.iter().all(|&v| (-13..=13).contains(&v)),
+            "HybridTQ19::from_parts: hi_vals entry outside [-13, 13]"
+        );
         Self { rows, cols, packed, hi_row_ptr, hi_cols, hi_vals, rounding: Rounding::Default }
     }
 
@@ -261,8 +313,12 @@ impl HybridTQ19 {
         // Sparse high corrections: buf[col] += hi · 3^7.
         let start = self.hi_row_ptr[row] as usize;
         let end = self.hi_row_ptr[row + 1] as usize;
+        assert!(
+            start <= end && end <= self.hi_cols.len() && end <= self.hi_vals.len(),
+            "HybridTQ19::reconstruct_row_into: invalid CSR range"
+        );
         for i in start..end {
-            // SAFETY: hi_cols[i] < cols <= buf.len() guaranteed by construction.
+            // SAFETY: from_parts verified hi_cols[i] < cols <= buf.len() and start..end <= len.
             unsafe {
                 *buf.get_unchecked_mut(*self.hi_cols.get_unchecked(i) as usize) +=
                     *self.hi_vals.get_unchecked(i) as i16 * LOW_MOD as i16;

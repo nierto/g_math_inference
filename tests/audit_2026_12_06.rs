@@ -8,7 +8,8 @@
 
 use g_math::fixed_point::Fixed;
 use g_math_inference::{
-    tq19_dot, tq19_dot_q2f, trit_dot, MxFp8Matrix, Mxfp8Activation, NvFp4Matrix, Nvfp4Activation,
+    tq19_dot, tq19_dot_q2f, trit_dot, HybridTQ19, MxFp8Matrix, Mxfp8Activation, NvFp4Matrix,
+    Nvfp4Activation, PlanarTQ19, PlaneData,
 };
 
 type Q16 = Fixed<i32, 16>;
@@ -73,4 +74,44 @@ fn audit_19_mxfp8_empty_scales_panics() {
         frac: 16,
     };
     let _ = m.matvec_quantized::<16>(&bad);
+}
+
+#[test]
+#[should_panic(expected = "hi_cols entry out of bounds")]
+fn audit_priv_13_hybrid_from_parts_oob_col_rejected() {
+    // Exact private-audit #13 reproducer: previously caused OOB heap write via get_unchecked_mut.
+    let m = HybridTQ19::from_parts(
+        1,
+        16,
+        vec![0u8; 24],
+        vec![0, 4],
+        vec![17, 18, 19, 20],
+        vec![13; 4],
+    );
+    let _ = m.matvec(&[Q16::from_int(1); 16]);
+}
+
+#[test]
+#[should_panic(expected = "hi_row_ptr end exceeds hi_cols length")]
+fn audit_priv_13_hybrid_from_parts_bad_row_ptr_rejected() {
+    let _ = HybridTQ19::from_parts(1, 16, vec![0u8; 24], vec![0, 99], vec![0], vec![1]);
+}
+
+#[test]
+#[should_panic(expected = "hi_vals entry outside [-13, 13]")]
+fn audit_priv_13_hybrid_from_parts_bad_hi_val_rejected() {
+    let _ = HybridTQ19::from_parts(1, 16, vec![0u8; 24], vec![0, 1], vec![0], vec![127]);
+}
+
+#[test]
+#[should_panic(expected = "sparse column index out of bounds")]
+fn audit_priv_13_planar_from_parts_oob_sparse_col_rejected() {
+    let mut planes = std::array::from_fn(|_| PlaneData::Empty);
+    planes[0] = PlaneData::Sparse {
+        row_ptr_pos: vec![0, 1],
+        cols_pos: vec![99],
+        row_ptr_neg: vec![0, 0],
+        cols_neg: vec![],
+    };
+    let _ = PlanarTQ19::from_parts(1, 16, planes);
 }

@@ -379,7 +379,59 @@ impl PlanarTQ19 {
     /// The caller is responsible for supplying planes that were produced by
     /// [`PlanarTQ19::from_tq19`] (or an equivalent encoder) for a matrix of
     /// the given shape.
+    ///
+    /// # Panics
+    /// Panics if any dense plane length/byte or sparse CSR pointer/column index
+    /// violates the format invariants.
     pub fn from_parts(rows: usize, cols: usize, planes: [PlaneData; NUM_PLANES]) -> Self {
+        let bytes_per_row = cols
+            .checked_add(4)
+            .expect("PlanarTQ19::from_parts: cols overflow")
+            / 5;
+        let expected_dense = rows
+            .checked_mul(bytes_per_row)
+            .expect("PlanarTQ19::from_parts: dense plane length overflow");
+        let expected_ptrs = rows
+            .checked_add(1)
+            .expect("PlanarTQ19::from_parts: rows overflow");
+        for plane in &planes {
+            match plane {
+                PlaneData::Empty => {}
+                PlaneData::Dense(bytes) => {
+                    assert_eq!(
+                        bytes.len(),
+                        expected_dense,
+                        "PlanarTQ19::from_parts: dense plane length mismatch"
+                    );
+                    assert!(
+                        bytes.iter().all(|&b| (b as usize) < 243),
+                        "PlanarTQ19::from_parts: dense byte outside [0, 242]"
+                    );
+                }
+                PlaneData::Sparse { row_ptr_pos, cols_pos, row_ptr_neg, cols_neg } => {
+                    for (ptrs, idxs) in [(row_ptr_pos, cols_pos), (row_ptr_neg, cols_neg)] {
+                        assert_eq!(
+                            ptrs.len(),
+                            expected_ptrs,
+                            "PlanarTQ19::from_parts: sparse row_ptr length mismatch"
+                        );
+                        assert_eq!(ptrs[0], 0, "PlanarTQ19::from_parts: row_ptr[0] must be 0");
+                        assert!(
+                            ptrs.windows(2).all(|w| w[0] <= w[1]),
+                            "PlanarTQ19::from_parts: sparse row_ptr must be non-decreasing"
+                        );
+                        assert!(
+                            (*ptrs.last().unwrap() as usize) <= idxs.len(),
+                            "PlanarTQ19::from_parts: sparse row_ptr end exceeds cols length"
+                        );
+                        assert!(
+                            idxs.iter().all(|&c| (c as usize) < cols),
+                            "PlanarTQ19::from_parts: sparse column index out of bounds"
+                        );
+                    }
+                }
+            }
+        }
         Self { rows, cols, planes, rounding: Rounding::Default }
     }
 
