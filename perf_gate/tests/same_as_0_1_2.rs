@@ -54,6 +54,10 @@ macro_rules! gate {
         fn $name() {
             silence();
             type X = Fixed<i32, $f>;
+            // the same format in the g_math line 0.1.2 is built on: identical words
+            type XO = g_math_old::fixed_point::Fixed<i32, $f>;
+            let raws = |v: &[X]| -> Vec<i32> { v.iter().map(|x| x.raw()).collect() };
+            let old_raws = |v: &[XO]| -> Vec<i32> { v.iter().map(|x| x.raw()).collect() };
             let mut rng = Rng(0x0310 + $f);
             let mut cases = 0usize;
             let mut panics = 0usize;
@@ -71,14 +75,17 @@ macro_rules! gate {
                             let xs: Vec<Vec<X>> = (0..b).map(|_| activation(&mut rng, cols, kind).into_iter().map(X::from_raw).collect()).collect();
                             let refs: Vec<&[X]> = xs.iter().map(|v| &v[..]).collect();
                             let x = &xs[0][..];
+                            let old_refs: Vec<&[XO]> = xs.iter().map(|v| XO::from_raw_slice(X::raw_slice(v))).collect();
+                            let ox = old_refs[0];
                             let checks = [
-                                ("matvec", run(|| om.matvec(x)), run(|| nm.matvec(x))),
-                                ("matvec_par", run(|| om.matvec_par(x)), run(|| nm.matvec_par(x))),
-                                ("matvec_q2f", run(|| om.matvec_q2f(x)), run(|| nm.matvec_q2f(x))),
-                                ("matvec_q2f_par", run(|| om.matvec_q2f_par(x)), run(|| nm.matvec_q2f_par(x))),
-                                ("matvec_batch_par", run(|| om.matvec_batch_par(&refs)), run(|| nm.matvec_batch_par(&refs))),
-                                ("matvec_batch_par_into", run(|| { let mut o = vec![X::from_raw(0); b * rows]; om.matvec_batch_par_into(&refs, &mut o); o }),
-                                                          run(|| { let mut o = vec![X::from_raw(0); b * rows]; nm.matvec_batch_par_into(&refs, &mut o); o })),
+                                // compared as raw words (the two crates' value types differ)
+                                ("matvec", run(|| old_raws(&om.matvec(ox))), run(|| raws(&nm.matvec(x)))),
+                                ("matvec_par", run(|| old_raws(&om.matvec_par(ox))), run(|| raws(&nm.matvec_par(x)))),
+                                ("matvec_q2f", run(|| om.matvec_q2f(ox)), run(|| nm.matvec_q2f(x))),
+                                ("matvec_q2f_par", run(|| om.matvec_q2f_par(ox)), run(|| nm.matvec_q2f_par(x))),
+                                ("matvec_batch_par", run(|| om.matvec_batch_par(&old_refs).iter().map(|v| old_raws(v)).collect::<Vec<_>>()), run(|| nm.matvec_batch_par(&refs).iter().map(|v| raws(v)).collect::<Vec<_>>())),
+                                ("matvec_batch_par_into", run(|| { let mut o = vec![XO::from_raw(0); b * rows]; om.matvec_batch_par_into(&old_refs, &mut o); old_raws(&o) }),
+                                                          run(|| { let mut o = vec![X::from_raw(0); b * rows]; nm.matvec_batch_par_into(&refs, &mut o); raws(&o) })),
                             ];
                             for (what, o, n) in checks {
                                 cases += 1;

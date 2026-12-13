@@ -1,8 +1,8 @@
 # g_math_inference
 
 Ternary weight formats and zero-multiply inference kernels over the
-fixed-point formats of [g_math](https://crates.io/crates/g_math) (0.7 and
-later): TQ1.9 (ten trits per weight in an i16), the five-trit row-scaled
+fixed-point formats of [g_math](https://crates.io/crates/g_math) (0.8; the
+0.1 releases of this crate are the ones for g_math 0.7): TQ1.9 (ten trits per weight in an i16), the five-trit row-scaled
 form, the bf16 / binary16 weight decoders and the quantisers, the
 compute-tier wide-output matvecs and the rayon row-parallel forms.
 
@@ -114,7 +114,7 @@ assert_eq!(planar.matvec(&acts), dense);
 ## Versions
 
 Each release names the g_math version it was verified against (see
-CHANGELOG.md). 0.1.0 depends on `g_math = "0.7"`.
+CHANGELOG.md). 0.2 depends on `g_math = "0.8"` and 0.1 on `g_math = "0.7"`: the format types are g_math's, so this crate and g_math move together.
 
 ## Tests
 

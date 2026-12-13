@@ -3,6 +3,36 @@
 All notable changes to g_math_inference are documented in this file. Each
 release names the g_math version it was verified against.
 
+## [0.2.0] - 2026-12-13
+
+Verified against g_math 0.8.0. The version moves to 0.2 because the kernels
+take and return g_math's `Fixed<S, F>`, and g_math 0.8 types are distinct
+from 0.7 types: a program moves both crates together.
+
+No kernel changed. Every output integer, error and panic equals 0.1.8:
+the suite (523 tests at the default formats, 803 with the 32-bit splits), the
+differential gate against the g_math 0.6.7 kernels at Q22.10, Q16.16 and
+Q32.32, and the comparison with the published 0.1.2 on the same raw words
+all pass against g_math 0.8.0.
+
+### Changed
+
+- **Depends on `g_math = "0.8.0"`** (was 0.7.8). See g_math's
+  `docs/UPGRADING_0.8.md` for what changes in g_math itself; none of it is
+  in the integer kernels this crate uses.
+
+### Security / Soundness
+
+- **`HybridTQ19::from_parts` and `PlanarTQ19::from_parts` validate their
+  invariants** (lengths, offsets and index ranges) before any kernel can read
+  through them.
+
+### Tests
+
+- The performance gate (`perf_gate/`) links both g_math lines, since the
+  0.1.2 it compares with is on g_math 0.7; it passes the same raw words to
+  both crates.
+
 ## [0.1.8] - 2026-12-07
 
 Verified against g_math 0.7.8.

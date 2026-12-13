@@ -8,6 +8,10 @@ use std::hint::black_box;
 use std::time::Instant;
 
 type Fx = Fixed<i32, 10>;
+/// The same format in the g_math line the 0.1.2 crate is built on.
+type OldFx = g_math_old::fixed_point::Fixed<i32, 10>;
+/// The same words, typed for the old crate.
+fn as_old(x: &[Fx]) -> &[OldFx] { OldFx::from_raw_slice(Fx::raw_slice(x)) }
 
 struct Rng(u64);
 impl Rng {
@@ -72,7 +76,7 @@ fn main() {
         let new_m = new::RowScaledTQ5::from_parts(rows, cols, data, scales);
         let x = activation(&mut rng, cols);
         let reps = if rows * cols > 4_000_000 { 60 } else { 600 };
-        let (o, n) = time2(reps, || { black_box(old_m.matvec_par(black_box(&x))); }, || { black_box(new_m.matvec_par(black_box(&x))); });
+        let (o, n) = time2(reps, || { black_box(old_m.matvec_par(black_box(as_old(&x)))); }, || { black_box(new_m.matvec_par(black_box(&x))); });
         report(format!("matvec_par {rows}x{cols}"), o, n);
     }
     for &(rows, cols, batch) in &[(12288usize, 4096usize, 64usize), (2048, 11008, 64), (11008, 2048, 64), (4096, 4096, 8), (4096, 4096, 3), (4096, 4096, 2)] {
@@ -81,8 +85,9 @@ fn main() {
         let new_m = new::RowScaledTQ5::from_parts(rows, cols, data, scales);
         let xs: Vec<Vec<Fx>> = (0..batch).map(|_| activation(&mut rng, cols)).collect();
         let refs: Vec<&[Fx]> = xs.iter().map(|v| &v[..]).collect();
+        let old_refs: Vec<&[OldFx]> = xs.iter().map(|v| as_old(v)).collect();
         let reps = if batch >= 64 { 16 } else { 80 };
-        let (o, n) = time2(reps, || { black_box(old_m.matvec_batch_par(black_box(&refs))); }, || { black_box(new_m.matvec_batch_par(black_box(&refs))); });
+        let (o, n) = time2(reps, || { black_box(old_m.matvec_batch_par(black_box(&old_refs))); }, || { black_box(new_m.matvec_batch_par(black_box(&refs))); });
         report(format!("matvec_batch_par {rows}x{cols} b{batch}"), o, n);
     }
 }
@@ -173,6 +178,7 @@ fn rowscaled19() {
             .collect();
         let xs: Vec<Vec<Fx>> = (0..8).map(|_| activation(&mut rng, cols)).collect();
         let refs: Vec<&[Fx]> = xs.iter().map(|v| &v[..]).collect();
+        let old_refs: Vec<&[OldFx]> = xs.iter().map(|v| as_old(v)).collect();
         println!("{name}:");
         let reps = if rows > 100_000 { 9 } else { 60 };
         {
@@ -180,7 +186,7 @@ fn rowscaled19() {
             for i in 0..reps + 3 {
                 let (o, n) = &mats[i % k];
                 let t = Instant::now();
-                black_box(o.matvec_par(black_box(&xs[0])));
+                black_box(o.matvec_par(black_box(as_old(&xs[0]))));
                 let ta = t.elapsed().as_nanos() as f64;
                 let t = Instant::now();
                 black_box(n.matvec_par(black_box(&xs[0])));
@@ -196,7 +202,7 @@ fn rowscaled19() {
             for i in 0..reps + 3 {
                 let (o, n) = &mats[i % k];
                 let t = Instant::now();
-                black_box(o.matvec_batch_par(black_box(sub)));
+                black_box(o.matvec_batch_par(black_box(&old_refs[..sub.len()])));
                 let ta = t.elapsed().as_nanos() as f64;
                 let t = Instant::now();
                 black_box(n.matvec_batch_par(black_box(sub)));

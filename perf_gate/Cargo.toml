@@ -11,7 +11,10 @@ publish = false
 [workspace]
 
 [dependencies]
-g_math = "0.7"
+# two g_math lines: 0.2.0 moved to g_math 0.8, the 0.1.2 it is compared with is on 0.7.
+# `Fixed` is `repr(transparent)` over its word in both, so one set of raw inputs serves both.
+g_math = "0.8"
+g_math_old = { package = "g_math", version = "0.7" }
 new = { package = "g_math_inference", path = ".." }
 old = { package = "g_math_inference", version = "=0.1.2" }
 rayon = "1"
